@@ -406,6 +406,11 @@
         document.addEventListener(ev, function (e) {
             var op = swap.outPos;
             if (!op || !swap.active || swap.released || e.target !== swap.outEl) return;
+            // A timeupdate queued before YT's load() can be dispatched after it, reading
+            // the reset currentTime (0) and pinning stopPos to the track start (seen with
+            // the event loop stalled ~90ms at swap-out). An element with nothing loaded
+            // says nothing about where its audio stopped.
+            if (e.target.readyState === 0) return;
             op.lastCt = e.target.currentTime; op.wallTs = performance.now(); op.advancing = !e.target.paused;
         }, true);
     });
