@@ -539,7 +539,7 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400 };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400, discardDeferMs: 0 };
     var bridge = null;                          // at most one live bridge, ever
     // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
     // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
@@ -585,6 +585,11 @@
         });
         b.listeners = [];
         try { if (b.el) b.el.pause(); } catch (e) {}
+        // Explicit detach before the URL goes (R16'): the element lets go of the owned
+        // MediaSource now, instead of whenever WebKit collects it. Pause first: measured
+        // (WebKit, playing element, max event-loop lag over the next 600ms) pause then
+        // detach = 89ms, detach then pause = 131-184ms, detach alone = 122-176ms.
+        try { if (b.el) { b.el.removeAttribute('src'); b.el.load(); } } catch (e) {}
         try { if (b.url) URL.revokeObjectURL(b.url); } catch (e) {}
         try { if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el); } catch (e) {}
         if (bridge === b) bridge = null;
@@ -629,13 +634,31 @@
 
     // The only exit before adopt. Idempotent, and it never touches main-element volume:
     // a warm bridge has never held anything.
-    function warmDiscard(w, reason) {
+    // Teardown contract (R16'), synchronous and in order: silent + paused; runOp and
+    // token invalidated so no pending warm continuation can act; warm listeners and
+    // timers gone; then bridgeTeardown (element listeners, explicit detach, revoke).
+    //
+    // deferMs > 0 (bridgeTune.discardDeferMs, default 0 = the R16' contract as written):
+    // everything above happens now EXCEPT the native pause/detach, which runs deferMs
+    // later; the element stays silent (volume 0) and inert (all its listeners removed,
+    // token/runOp dead). Measured (WebKit mock): pausing + detaching a PLAYING element
+    // blocks the event loop ~89ms in a later task, and at swap-out that pushed the cold
+    // fallback's audible to 557ms against 0-1ms for a plain cold switch; deferred, 0ms.
+    function warmDiscard(w, reason, deferMs) {
         if (!w || w.state === 'discarded' || w.state === 'adopted') return;
         w.state = 'discarded';
         if (warm === w) warm = null;
-        warmDropOwn(w);
-        bridgeTeardown(w);
-        emit('bridge', 'warm-discard', { token: w.token, reason: reason, ageMs: Math.round(performance.now() - w.buildTs) });
+        var defer = deferMs > 0 && !w.el.paused;
+        try { w.el.volume = 0; if (!defer) w.el.pause(); } catch (e) {}
+        var token = w.token;
+        w.token = 0;                        // never matches a captured token again
+        warmDropOwn(w);                     // bumps runOp, drops warm-run listeners + tick
+        if (defer) {
+            w.listeners.forEach(function (l) { try { l[0].removeEventListener(l[1], l[2], l[3]); } catch (e) {} });
+            w.listeners = [];
+            setTimeout(function () { bridgeTeardown(w); }, deferMs);
+        } else bridgeTeardown(w);
+        emit('bridge', 'warm-discard', { token: token, reason: reason, ageMs: Math.round(performance.now() - w.buildTs), deferredMs: defer ? deferMs : 0 });
     }
 
     // Warm-only lifetime pieces: the idle/age timers and the pagehide listener. Adopt
@@ -1094,6 +1117,7 @@
         w.token = ++warmToken; w.state = 'building'; w.intent = kind;
         w.idleTimer = null; w.ageTimer = null; w.warmListeners = [];
         w.warmRunListeners = []; w.runTick = null; w.runOp = 0; w.ownPauses = 0;
+        w.everPlayed = false;               // R16: latched before any warm play(), never reset
         // Silent from creation: nothing under the warm owner ever writes a non-zero
         // volume; only the live unmute/start after release does (R9').
         try { w.el.volume = 0; } catch (e) {}
@@ -1350,6 +1374,7 @@
             if (!warmOpLive(w, token, op)) return;
             warmRunStop(w, 'play-rejected');
         };
+        w.everPlayed = true;
         var p = el.play();
         if (p && typeof p.then === 'function') p.then(ok, bad);
         else ok();
@@ -1492,6 +1517,14 @@
             var posAtOut = estimatePos();          // snapshot: extrapolated, never click-time ct
             if (w) {
                 var veto = warmAdoptVeto(w, g, posAtOut);
+                // R16: a warm bridge that has played but is not running-ready costs more
+                // to rescue (pause stall + slow seek on a just-played element: 554ms in
+                // u3) than a fresh cold build. Discard it fully and fall through to the
+                // cold path below with the same g / posAtOut / generation.
+                if (!veto && w.everPlayed && !warmRunReadiness(w, posAtOut).ready) {
+                    warmDiscard(w, 'not-ready-played', bridgeTune.discardDeferMs);
+                    w = null; veto = 'not-ready-played';
+                }
                 if (!veto) {
                     try { return bridgeAdopt(w, generation, g, posAtOut); }
                     catch (e) {
@@ -1501,10 +1534,11 @@
                         return bridgeStop(w, 'adopt-threw');
                     }
                 }
-                warmDiscard(w, veto);
+                if (w) warmDiscard(w, veto);
             }
 
             var b = bridge = bridgeRecord(g.st, g.ms);
+            if (veto === 'not-ready-played') b.fallback = 'cold';
             b.live = true; b.generation = generation; b.posAtOut = posAtOut;
             b.volume = g.vol;                      // frozen at capture; later volumechange is never mirrored
             b.outTs = performance.now();

@@ -699,17 +699,21 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 // noDip with onsetTs null, never a synthesized onset at release: the
                 // caller then demands coverage through release+600ms, so a hole in the
                 // feed can't pass as "no gap" (codex diff review r2 #4).
+                // quietTs: where the silence STARTS (first quiet point after release). In
+                // a control row the outgoing element stops at its `emptied`, so quietTs -
+                // release estimates the JS-event -> tap-capture lag; with the bridge, it
+                // says which side of release a residual gap sits on.
                 function onsetAfter(tRel) {
-                    var quietSeen = false;
+                    var quietSeen = false, quietTs = null;
                     for (var i = 0; i < rms.length; i++) {
                         var p = rms[i];
                         if (p.t < tRel) continue;
-                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: null, onsetMs: 0, dip: false, noDip: true };
-                        if (p.v < TH) quietSeen = true;
-                        else if (quietSeen) return { onsetTs: p.t, onsetMs: p.t - tRel, dip: true };
+                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: null, onsetMs: 0, dip: false, noDip: true, quietTs: null };
+                        if (p.v < TH) { if (!quietSeen) quietTs = p.t; quietSeen = true; }
+                        else if (quietSeen) return { onsetTs: p.t, onsetMs: p.t - tRel, dip: true, quietTs: quietTs };
                         if (p.t > tRel + 3000) break;
                     }
-                    return { onsetTs: null, onsetMs: null, dip: quietSeen, noDip: false };
+                    return { onsetTs: null, onsetMs: null, dip: quietSeen, noDip: false, quietTs: quietTs };
                 }
                 function btn(c) { return document.querySelector('.av-toggle button.' + c); }
                 var intentLeadMs = 600;
@@ -770,6 +774,10 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         intent: !!intent, leadMs: intent ? (leadMs || intentLeadMs) : null,
                         warmRun: !!(window.__smootherFlags && window.__smootherFlags.warmRun), warm: start ? start.warm : null,
                         running: adopt && 'running' in adopt ? adopt.running : null, notReadyReason: adopt ? adopt.notReadyReason || null : null,
+                        // R16: which branch a not-ready warm run took (cold = discarded after
+                        // playing; prime = never played, R11' prime path).
+                        fallback: evs.some(function (e) { return e.module === 'bridge' && e.event === 'warm-discard' && e.reason === 'not-ready-played'; }) ? 'cold'
+                            : (adopt && adopt.running === false ? 'prime' : null),
                         warmReadyMs: wReady ? wReady.sinceBuildMs : null, adoptDriftMs: adopt && 'driftMs' in adopt ? adopt.driftMs : null,
                         clickToReleaseMs: tRelease ? Math.round(tRelease - t0) : null,
                         releaseToStartMs: start ? start.releaseToStartMs : null,
@@ -778,6 +786,8 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         silentMs: cov.valid ? silentMs(w0, w1) : null,
                         noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE', covWhy: cov.why || null,
                         offAtEval: clk.off === null ? null : +clk.off.toFixed(2),
+                        silenceStartMs: cov.valid && on.quietTs !== null && on.quietTs !== undefined ? +(on.quietTs - tRelease).toFixed(1) : null,
+                        warmVolFloor: window.__streamSmoother ? window.__streamSmoother.bridgeTuning.warmVolFloor || 0 : null,
                         dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
                         end: endEv ? endEv.event + ':' + endEv.reason : null
                     });
@@ -823,6 +833,17 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     await seekSettle(60);
                     await toggle('song-button', 'treat2-song', true, treatLeadMs);
                     await toggle('video-button', 'treat2-video', true, treatLeadMs);
+                    // (A) volume-floor experiment: is the ~160ms floor after a running unmute
+                    // WebKit idling a volume-0 element? Same long hover, floor 1e-4 (-80dB).
+                    window.__streamSmoother.bridgeTuning.warmVolFloor = 1e-4;
+                    L('PHASE floor', { warmVolFloor: 1e-4, leadMs: treatLeadMs });
+                    await seekSettle(60);
+                    await toggle('song-button', 'floor-song', true, treatLeadMs);
+                    await toggle('video-button', 'floor-video', true, treatLeadMs);
+                    await seekSettle(60);
+                    await toggle('song-button', 'floor2-song', true, treatLeadMs);
+                    await toggle('video-button', 'floor2-video', true, treatLeadMs);
+                    window.__streamSmoother.bridgeTuning.warmVolFloor = 0;
                     // Realistic short hover with the run on: shows whether it is ready in
                     // time or falls back (warm-adopt notReadyReason).
                     L('PHASE treat-short', { leadMs: intentLeadMs });
@@ -866,6 +887,10 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         if (!/^ROW /.test(e.tag) || e.verdict !== 'VALID' || e.offAtEval === null) return;
                         if (Math.abs(clk.off - e.offAtEval) > 2) { e.verdict = 'INCONCLUSIVE'; e.covWhy = 'clock-moved'; e.onsetMs = null; e.silentMs = null; }
                     });
+                    // Tap lag estimate: silence start after release in CONTROL rows (outgoing
+                    // stops at emptied; nothing else plays), median over valid rows.
+                    var lags = log.filter(function (e) { return /^ROW ctrl-/.test(e.tag) && e.verdict === 'VALID' && typeof e.silenceStartMs === 'number'; }).map(function (e) { return e.silenceStartMs; });
+                    L('TAPLAG', { n: lags.length, estMs: pct(lags, 0.5), values: JSON.stringify(lags) });
                     var h = clk.hist;
                     L('CLOCK', { ok: clockOk(), feeds: clk.feeds, unstamped: clk.unstamped, offMs: clk.off === null ? null : +clk.off.toFixed(2),
                         moved100Ms: h.length > 100 ? +Math.abs(h[h.length - 1] - h[h.length - 101]).toFixed(2) : null, remaps: clk.remaps,
