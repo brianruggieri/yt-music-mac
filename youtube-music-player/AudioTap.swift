@@ -45,37 +45,52 @@ final class RingBuffer: @unchecked Sendable {
     // samples ever written; readCount tracks total drained. available = writeCount - readCount.
     private var writeCount = 0
     private var readCount = 0
-    // Capture-time anchors: (writeCount at the first sample of an IOProc buffer, its host
-    // time). Lets a drain say WHEN its first sample was captured, not when JS received it
-    // (the toggle probe's RMS coverage; receipt time bunches up behind main-thread stalls).
-    // Preallocated; the RT writer only stores into them under the existing lock.
-    private static let anchorCap = 256
+    // Capture-time anchors, one per write (IOProc buffer): (writeCount at its first
+    // sample, its sample count, its host time; 0 = the IOProc gave no valid host time).
+    // Lets a drain say WHEN its samples were captured, not when JS received them (the
+    // toggle probe's RMS coverage; receipt time bunches up behind main-thread stalls).
+    // Every write is recorded, so a timestamp-less buffer is an explicit unknown span
+    // rather than silently inheriting an earlier buffer's time (codex diff review #2).
+    // Preallocated (1024 buffers > the 1s ring at any IOProc size >= 48 frames); the RT
+    // writer only stores into them under the existing lock.
+    private static let anchorCap = 1024
     private var anchorIdx = [Int](repeating: 0, count: RingBuffer.anchorCap)
+    private var anchorLen = [Int](repeating: 0, count: RingBuffer.anchorCap)
     private var anchorHost = [UInt64](repeating: 0, count: RingBuffer.anchorCap)
     private var anchorCount = 0
     func write(_ samples: UnsafeBufferPointer<Float>, hostTime: UInt64 = 0) {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
-        if hostTime != 0 {
-            let slot = anchorCount % RingBuffer.anchorCap
-            anchorIdx[slot] = writeCount; anchorHost[slot] = hostTime
-            anchorCount += 1
-        }
+        let slot = anchorCount % RingBuffer.anchorCap
+        anchorIdx[slot] = writeCount; anchorLen[slot] = samples.count; anchorHost[slot] = hostTime
+        anchorCount += 1
         for s in samples { buf[writeIdx] = s; writeIdx = (writeIdx + 1) % cap }
         writeCount += samples.count
     }
-    // Host time of interleaved-stereo sample index `idx`, from the newest anchor at or
-    // before it. 0 when no anchor covers it. Caller holds the lock.
-    private func hostTimeLocked(at idx: Int, framesPerSecond: Double, ticksPerSecond: Double) -> UInt64 {
+    // Capture host times of the first and last frames of the span [start, start+count)
+    // of interleaved samples, or (0, 0) if any part of it was written without a valid
+    // host time or is older than the retained anchors. Caller holds the lock.
+    private func spanHostTimesLocked(start: Int, count: Int, framesPerSecond: Double, ticksPerSecond: Double) -> (UInt64, UInt64) {
+        let end = start + count                      // exclusive
+        let lastIdx = end - 2                        // first sample of the last frame
+        var first: UInt64 = 0, last: UInt64 = 0
+        var reached = false
         var n = min(anchorCount, RingBuffer.anchorCap), k = anchorCount - 1
+        func at(_ slot: Int, _ idx: Int) -> UInt64 {
+            anchorHost[slot] &+ UInt64(Double(idx - anchorIdx[slot]) / 2 / framesPerSecond * ticksPerSecond)
+        }
         while n > 0 {
             let slot = k % RingBuffer.anchorCap
-            if anchorIdx[slot] <= idx {
-                let frames = Double(idx - anchorIdx[slot]) / 2
-                return anchorHost[slot] &+ UInt64(frames / framesPerSecond * ticksPerSecond)
+            let a0 = anchorIdx[slot], a1 = a0 + anchorLen[slot]
+            if a1 <= start { reached = true; break }  // older than the span: done
+            if a0 < end {                            // overlaps the span
+                if anchorHost[slot] == 0 { return (0, 0) }
+                if lastIdx >= a0 && lastIdx < a1 { last = at(slot, lastIdx) }
+                if start >= a0 && start < a1 { first = at(slot, start); reached = true; break }
             }
             k -= 1; n -= 1
         }
-        return 0
+        if !reached || first == 0 || last == 0 { return (0, 0) }
+        return (first, last)
     }
     func latest(_ n: Int) -> [Float] {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
@@ -92,9 +107,9 @@ final class RingBuffer: @unchecked Sendable {
     func drain(_ maxSamples: Int) -> [Float] {
         drainStamped(maxSamples, framesPerSecond: 0, ticksPerSecond: 0).samples
     }
-    /// drain(), plus the capture host times of the first and last drained frames (0 when
-    /// unknown). first..last spanning more than the frame count says the capture itself
-    /// was discontinuous inside this batch.
+    /// drain(), plus the capture host times of the first and last drained frames. Both
+    /// are 0 (unknown) if any drained buffer had no valid host time. first..last spanning
+    /// more than the frame count says the capture itself was discontinuous in this batch.
     func drainStamped(_ maxSamples: Int, framesPerSecond: Double, ticksPerSecond: Double)
         -> (samples: [Float], firstHost: UInt64, lastHost: UInt64) {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
@@ -106,9 +121,8 @@ final class RingBuffer: @unchecked Sendable {
         var idx = readCount % cap
         for i in 0..<n { out[i] = buf[idx]; idx = (idx + 1) % cap }
         var first: UInt64 = 0, last: UInt64 = 0
-        if framesPerSecond > 0 && ticksPerSecond > 0 {
-            first = hostTimeLocked(at: readCount, framesPerSecond: framesPerSecond, ticksPerSecond: ticksPerSecond)
-            last = hostTimeLocked(at: readCount + n - 2, framesPerSecond: framesPerSecond, ticksPerSecond: ticksPerSecond)
+        if framesPerSecond > 0 && ticksPerSecond > 0 && n >= 2 {
+            (first, last) = spanHostTimesLocked(start: readCount, count: n, framesPerSecond: framesPerSecond, ticksPerSecond: ticksPerSecond)
         }
         readCount += n
         return (out, first, last)
