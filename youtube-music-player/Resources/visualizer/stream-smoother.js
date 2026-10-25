@@ -354,11 +354,19 @@
         onSwapReleased(swap.generation);
     }
 
-    // YT may drop the outgoing element instead of emptying it; a detached element has
-    // stopped sounding, so that counts as release too.
+    // YT may drop the outgoing element instead of emptying it. Detached alone does NOT
+    // mean silent: HTML runs the removal-induced pause at the next stable state, so a
+    // check that lands in between sees a detached element that is still playing — and
+    // opening the latch there doubles both streams (codex diff review r2 #1). So
+    // release requires the CONFIRMED pause too. We wait for it rather than calling
+    // pause() ourselves: the element is YT's, and a remove+reinsert move (which the
+    // spec exempts from that pause) would be wrongly stopped by us. The wait costs
+    // nothing in practice: the removal pause fires `pause`, which re-runs this check
+    // (player-scope listener below), and the 25ms poll backs it up.
     function checkOutDetached() {
         try {
-            if (swap.active && !swap.released && swap.outEl && !swap.outEl.isConnected) markReleased('detached');
+            var o = swap.outEl;
+            if (swap.active && !swap.released && o && !o.isConnected && o.paused) markReleased('detached');
         } catch (e) {}
     }
 
@@ -522,7 +530,7 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06 };
     var bridge = null;                          // at most one live bridge, ever
     // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
     // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
@@ -792,18 +800,44 @@
         bridgeListen(b, window, 'pagehide', function () { bridgeStop(b, 'pagehide'); });
     }
 
+    // Readiness of the bridge element's own playback, kept CURRENT rather than
+    // first-seen: a seek or stall after `playing` means it is not producing audio
+    // again until a fresh `playing` (or `seeked` while still running and buffered).
+    // Without that, a corrective seek at release reported audible-at-0ms while the
+    // element was still seeking (codex diff review r2 #2). Any pause we did not cause is
+    // an interruption (WebKit can interrupt silent playback): stop rather than carry a
+    // dead bridge into the alignment hold, which would silence the incoming stream
+    // against nothing (r2 #3). Teardown removes these listeners before its own pause().
+    function bridgeWatchPlayback(b) {
+        if (b.watching) return;
+        b.watching = true;
+        b.playingTs = 0;
+        bridgeListen(b, b.el, 'playing', function () {
+            if (!b.playingTs) b.playingTs = performance.now();
+            bridgeEmitAudible(b);
+        });
+        bridgeListen(b, b.el, 'seeked', function () {
+            if (!b.playingTs && !b.el.paused && b.el.readyState >= 3) b.playingTs = performance.now();
+            bridgeEmitAudible(b);
+        });
+        ['seeking', 'waiting'].forEach(function (ev) {
+            bridgeListen(b, b.el, ev, function () { b.playingTs = 0; });
+        });
+        bridgeListen(b, b.el, 'pause', function () { bridgeStop(b, 'bridge-paused'); });
+    }
+
     // Emitted once the bridge is really producing audio: the play() promise has
     // fulfilled (so this is not a rejected start) AND the element's own `playing`
     // fired. Whichever lands second emits; playingTs is the stamp either way.
     // A running start was already `playing` (silently) before release; it becomes
     // audible at the unmute, so the later of the two stamps is the audible moment.
     function bridgeEmitAudible(b) {
-        if (b.audibleEmitted || !b.playingTs || !b.started) return;
+        if (b.audibleEmitted || !b.playingTs || !b.started || b.el.seeking || b.el.paused) return;
         b.audibleEmitted = true;
         var ts = b.running ? Math.max(b.playingTs, b.unmuteTs) : b.playingTs;
         emit('bridge', 'audible', {
             generation: b.generation, warm: !!b.warm, running: !!b.running,
-            emptiedToAudibleMs: Math.round(ts - b.releaseTs)
+            emptiedToAudibleMs: Math.round(ts - b.releaseTs), reseeked: !!b.reseeked
         });
     }
 
@@ -815,31 +849,43 @@
     // element already running does. Unmuting at release costs ~0ms. Inaudible until
     // then, so "never audible while the outgoing element is alive" still holds; the
     // latch now gates the unmute instead of play().
+    //
+    // ORDER MATTERS: seek first, play only after `seeked`. A seek still pending when
+    // play() is issued got stuck behind the outgoing teardown and took ~420-460ms to
+    // land (measured) — the element reported `playing` throughout, which is how the
+    // first version of this falsely logged audible-at-0ms. A seek on the PAUSED
+    // element at swap-out lands in 2-4ms (measured), well before release (~40ms).
     function bridgeRunSilent(b) {
-        b.running = true;
+        b.running = true; b.runPending = true;
         try {
             var op = swap.outPos, now = performance.now();
             var target = op ? op.lastCt + (op.advancing ? (now - op.wallTs) / 1000 : 0) : b.posAtOut;
-            // Led by the median out->release span: a just-started element reports a
-            // frozen currentTime through its output startup (measured: still at the seek
-            // target ~40ms later), so without the lead release always had to re-seek.
+            // Led by the median out->release span (same as the warm prime): the element's
+            // reported currentTime barely moves in the ~15-30ms between play() and
+            // release (measured), so this is where the release-time reading lands.
             target += bridgeTune.primeLeadS;
             if (Math.abs(b.el.currentTime - target) > bridgeTune.primeDriftS) b.el.currentTime = target;
             b.el.volume = 0;                // owned element: the accessor passes through natively
-            bridgeListen(b, b.el, 'playing', function () {
-                if (b.playingTs) return;
-                b.playingTs = performance.now();
-                bridgeEmitAudible(b);
-            });
-            var p = b.el.play();
-            emit('bridge', 'run-silent', { generation: b.generation, warm: !!b.warm, pos: +target.toFixed(3) });
-            var ok = function () {
+            var gone = false;
+            var go = function () {
+                if (gone) return;
+                gone = true; b.runPending = false;
                 if (bridge !== b || b.stopped) return;
-                b.runOk = true;
-                if (b.playRequested) { b.started = true; bridgeEmitAudible(b); }
+                // Release beat the seek: too late for a silent run, start normally.
+                if (swap.released) { b.running = false; return bridgeMaybeStart(b); }
+                bridgeWatchPlayback(b);
+                var p = b.el.play();
+                emit('bridge', 'run-silent', { generation: b.generation, warm: !!b.warm, pos: +b.el.currentTime.toFixed(3), waitMs: Math.round(performance.now() - now) });
+                var ok = function () {
+                    if (bridge !== b || b.stopped) return;
+                    b.runOk = true;
+                    if (b.playRequested) { b.started = true; bridgeEmitAudible(b); }
+                };
+                if (p && typeof p.then === 'function') p.then(ok, function () { bridgeStop(b, 'play-rejected'); });
+                else ok();
             };
-            if (p && typeof p.then === 'function') p.then(ok, function () { bridgeStop(b, 'play-rejected'); });
-            else ok();
+            if (b.el.seeking) bridgeListen(b, b.el, 'seeked', function () { try { go(); } catch (e) { bridgeStop(b, 'run-failed'); } });
+            else go();
         } catch (e) {
             bridgeStop(b, 'run-failed');
         }
@@ -855,7 +901,10 @@
             if (bridgeTune.runningStart && !b.running) bridgeRunSilent(b);
             return;
         }
-        if (b.running) return bridgeUnmute(b);
+        if (b.running) {
+            if (b.runPending) return;       // its `seeked` continuation sees the release and starts normally
+            return bridgeUnmute(b);
+        }
         try {
             // Start where the outgoing audio actually went silent, not where it was at
             // the click: the click->release span already played once through the
@@ -871,11 +920,7 @@
             var main = mainVideo();
             if (main && 'preservesPitch' in b.el) b.el.preservesPitch = main.preservesPitch;
             b.el.volume = b.volume;         // owned element: the accessor passes through natively
-            bridgeListen(b, b.el, 'playing', function () {
-                if (b.playingTs) return;
-                b.playingTs = performance.now();
-                bridgeEmitAudible(b);
-            });
+            bridgeWatchPlayback(b);
             b.playRequested = true;         // before play(): a handover during the pending promise must still tear down
             var p = b.el.play();
             var now = performance.now();
@@ -908,9 +953,21 @@
             var stopPos = swap.stopPos;
             if (!(stopPos >= 0)) stopPos = b.posAtOut;
             b.stopPos = stopPos; b.releaseTs = swap.releaseTs;
+            // The silent run must still be running. An interrupted one would unmute into
+            // nothing, and the handover would then align against a stopped bridge.
+            if (b.el.paused || b.el.ended) return bridgeStop(b, 'bridge-not-playing');
             var driftMs = Math.round((b.el.currentTime - stopPos) * 1000);
             var seeked = false;
-            if (Math.abs(driftMs) > bridgeTune.primeDriftS * 1000) { b.el.currentTime = stopPos; seeked = true; }
+            // Wider tolerance than the paused path: a seek on the now-PLAYING element
+            // issued inside the teardown stalls ~300-450ms before it lands (measured),
+            // which is far worse than a few tens of ms of misalignment. Beyond the cap
+            // the content would audibly jump or repeat, so it is still corrected.
+            if (Math.abs(driftMs) > bridgeTune.runDriftMaxS * 1000) {
+                b.el.currentTime = stopPos; seeked = true;
+                // `seeking` is queued, so invalidate synchronously: the audible check
+                // right below must not see the pre-seek `playing`.
+                b.playingTs = 0; b.reseeked = true;
+            }
             if (!bridgeCovers(b.sb, stopPos)) { bridgeCoverageMiss(b, b.retentionRef, b.sb, stopPos); return bridgeStop(b, 'stop-not-buffered'); }
             var main = mainVideo();
             if (main && 'preservesPitch' in b.el) b.el.preservesPitch = main.preservesPitch;
@@ -1147,6 +1204,10 @@
             if (!b || b.stopped || b.generation !== generation) return;
             if (!b.started) return bridgeStop(b, 'handover-before-start');
             if (b.rampTimer || b.holdTimer) return;
+            // Never hold the incoming stream silent against a bridge that is not
+            // sounding: a stopped one is torn down, a stalled one just ramps out.
+            if (b.el.paused || b.el.ended) return bridgeStop(b, 'bridge-not-playing');
+            if (b.el.readyState < 3 || b.el.seeking) return bridgeBeginRamp(b, bridgeTune.rampMs, 'handover-unready');
             var main = mainVideo();
             var mainCt = main ? main.currentTime : -1;
             var bridgeCt = 0;
