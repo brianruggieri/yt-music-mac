@@ -610,29 +610,100 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     if (start !== null) longest = Math.max(longest, prev - start);
                     return longest;
                 }
+                // A window counts only if the feed actually covered it: points at both
+                // edges and no hole wider than ~1.5 batches. A dropped stretch of RMS
+                // reads exactly like silence (or like no silence), so an uncovered
+                // window can neither pass nor fail anything.
+                function coverage(t0, t1) {
+                    var pts = rms.filter(function (p) { return p.t >= t0 && p.t <= t1; });
+                    if (!pts.length) return { valid: false, n: 0, maxGap: null, edge0: null, edge1: null };
+                    var maxGap = 0;
+                    for (var i = 1; i < pts.length; i++) maxGap = Math.max(maxGap, pts[i].t - pts[i - 1].t);
+                    var edge0 = pts[0].t - t0, edge1 = t1 - pts[pts.length - 1].t;
+                    return { valid: edge0 <= 25 && edge1 <= 25 && maxGap <= 25, n: pts.length, maxGap: maxGap, edge0: edge0, edge1: edge1 };
+                }
+                // Audible onset after the outgoing release. The tap reads the output
+                // pipeline, so the outgoing tail can still be above threshold for a few
+                // batches after `emptied`: onset is the first loud point after the first
+                // quiet one. No quiet point within 600ms = no gap at all (onset 0).
+                function onsetAfter(tRel) {
+                    var quietSeen = false;
+                    for (var i = 0; i < rms.length; i++) {
+                        var p = rms[i];
+                        if (p.t < tRel) continue;
+                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: tRel, onsetMs: 0, dip: false };
+                        if (p.v < TH) quietSeen = true;
+                        else if (quietSeen) return { onsetTs: p.t, onsetMs: p.t - tRel, dip: true };
+                        if (p.t > tRel + 3000) break;
+                    }
+                    return { onsetTs: null, onsetMs: null, dip: quietSeen };
+                }
                 function btn(c) { return document.querySelector('.av-toggle button.' + c); }
-                async function toggle(cls, label) {
+                var intentLeadMs = 600;
+                // Realistic hover path: the pointer reaches the button well before the
+                // press. pointerenter does not bubble; the smoother listens in capture
+                // on document, so dispatching on the button reaches it either way.
+                function hover(b) {
+                    ['pointerover', 'pointerenter'].forEach(function (type) {
+                        try { b.dispatchEvent(new PointerEvent(type, { bubbles: type === 'pointerover', composed: true, pointerType: 'mouse', isPrimary: true })); } catch (e) {}
+                    });
+                }
+                function smootherSince(t0) { return log.filter(function (e) { return e.tag === 'SMOOTHER' && e.t >= t0; }); }
+                function find(evs, mod, ev) { for (var i = 0; i < evs.length; i++) if (evs[i].module === mod && evs[i].event === ev) return evs[i]; return null; }
+                async function toggle(cls, label, intent) {
+                    if (intent) { hover(btn(cls)); await sleep(intentLeadMs); }
                     var t0 = performance.now();
-                    L('CLICK ' + label, { ct: +v().currentTime.toFixed(3) });
+                    L('CLICK ' + label, { ct: +v().currentTime.toFixed(3), intent: !!intent });
+                    post('progress ' + label);
                     btn(cls).click();
                     await sleep(6000);
-                    L('GAP ' + label, { silentMs: silentMs(t0, t0 + 3500), rmsPoints: rms.length });
+                    var evs = smootherSince(t0);
+                    var relEv = find(evs, 'swap', 'released');
+                    // Control runs have the smoother's bridge off but the foundation still
+                    // tracks release; fall back to the first media `emptied` otherwise.
+                    var tRelease = relEv ? relEv.t : 0;
+                    if (!tRelease) for (var i = 0; i < log.length; i++) if (log[i].t >= t0 && log[i].tag === 'emptied') { tRelease = log[i].t; break; }
+                    var on = tRelease ? onsetAfter(tRelease) : { onsetTs: null, onsetMs: null, dip: null };
+                    var w0 = tRelease - 50, w1 = on.onsetTs !== null ? on.onsetTs + 100 : tRelease + 600;
+                    var cov = tRelease ? coverage(w0, w1) : { valid: false, n: 0 };
+                    var start = find(evs, 'bridge', 'start'), aud = find(evs, 'bridge', 'audible');
+                    var endEv = null;
+                    for (var k = 0; k < evs.length; k++) if (evs[k].module === 'bridge' && (evs[k].event === 'end' || evs[k].event === 'abort')) { endEv = evs[k]; break; }
+                    L('GAP ' + label, {
+                        valid: cov.valid, coverage: JSON.stringify(cov),
+                        silentMs: cov.valid ? silentMs(w0, w1) : null,
+                        onsetMs: cov.valid ? on.onsetMs : null, dip: on.dip,
+                        silentMsWide: silentMs(t0, t0 + 3500), rmsPoints: rms.length
+                    });
                     // The audible transition is align-release when the hold ran, else handover.
                     var rel = null, hand = null;
-                    for (var i = log.length - 1; i >= 0; i--) {
-                        var e = log[i];
+                    for (var j = log.length - 1; j >= 0; j--) {
+                        var e = log[j];
                         if (e.tag !== 'SMOOTHER' || e.t < t0) continue;
                         if (!rel && e.module === 'bridge' && e.event === 'align-release') rel = e;
                         if (!hand && e.module === 'swap' && e.event === 'handover') hand = e;
                     }
                     var tRel = rel ? rel.t : (hand ? hand.t : 0);
-                    if (tRel) L('DUP ' + label, dupMetric(tRel));
+                    var dup = tRel ? dupMetric(tRel) : null;
+                    if (dup) L('DUP ' + label, dup);
+                    L('ROW ' + label, {
+                        intent: !!intent, warm: start ? start.warm : null,
+                        clickToReleaseMs: tRelease ? Math.round(tRelease - t0) : null,
+                        releaseToStartMs: start ? start.releaseToStartMs : null,
+                        emptiedToAudibleMs: aud ? aud.emptiedToAudibleMs : null,
+                        onsetMs: cov.valid ? on.onsetMs : null,
+                        silentMs: cov.valid ? silentMs(w0, w1) : null,
+                        verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE',
+                        dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
+                        end: endEv ? endEv.event + ':' + endEv.reason : null
+                    });
                 }
-                // Position-matched pairs: same seek target + settle before control and
-                // treatment so musical dynamics don't skew the RMS comparison.
+                // Position-matched pairs: same seek target + settle before every pair so
+                // musical dynamics don't skew the RMS comparison.
                 async function seekSettle(sec) { try { v().currentTime = sec; } catch (e) {} await sleep(2500); }
                 async function run() {
                     post('probe installed on ' + location.pathname);
+                    setInterval(function () { var x = v(); post('hb ' + (x ? 'rs=' + x.readyState + ' paused=' + x.paused + ' ct=' + x.currentTime.toFixed(1) : 'novideo') + ' rms=' + rms.length + ' log=' + log.length + ' vis=' + document.visibilityState); }, 5000);
                     await sleep(8000);
                     if (!/watch/.test(location.pathname)) { post('navigating to watch page'); location.href = 'https://music.youtube.com/watch?v=i3Jv9fNPjgk'; return; }
                     for (var i = 0; i < 40 && !(v() && v().readyState >= 3 && !v().paused && v().currentTime > 2); i++) {
@@ -652,25 +723,41 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     log.length = 0;
                     L('PHASE control', { flags: JSON.stringify(window.__smootherFlags) });
                     await seekSettle(60);
-                    await toggle('song-button', 'ctrl-song');
-                    await toggle('video-button', 'ctrl-video');
+                    await toggle('song-button', 'ctrl-song', true);
+                    await toggle('video-button', 'ctrl-video', true);
                     window.__smootherFlags.bridge = true;
                     window.__smootherFlags.loudness = true;
                     L('PHASE treatment', { flags: JSON.stringify(window.__smootherFlags) });
                     await seekSettle(60);
-                    await toggle('song-button', 'treat-song');
-                    await toggle('video-button', 'treat-video');
-                    await toggle('song-button', 'treat2-song');
-                    await toggle('video-button', 'treat2-video');
+                    await toggle('song-button', 'treat-song', true);
+                    await toggle('video-button', 'treat-video', true);
+                    await seekSettle(60);
+                    await toggle('song-button', 'treat2-song', true);
+                    await toggle('video-button', 'treat2-video', true);
+                    // Cold fallback: no intent, so no warm build — the pre-warm path must
+                    // still bridge exactly as before.
+                    L('PHASE cold', {});
+                    await seekSettle(60);
+                    await toggle('song-button', 'cold-song', false);
+                    await toggle('video-button', 'cold-video', false);
                     L('PHASE rapid', {});
+                    hover(btn('song-button')); await sleep(intentLeadMs);
                     var t0 = performance.now();
                     btn('song-button').click(); await sleep(150); btn('video-button').click();
                     await sleep(6000);
-                    L('GAP rapid', { silentMs: silentMs(t0, t0 + 3000) });
+                    var rev = smootherSince(t0), gens = {}, superseded = false;
+                    rev.forEach(function (e) {
+                        if (e.module === 'swap' && (e.event === 'out' || e.event === 'superseded')) gens[e.generation] = e.event;
+                        if (e.module === 'bridge' && (e.event === 'end' || e.event === 'abort') && e.reason === 'superseded') superseded = true;
+                    });
+                    var nGen = Object.keys(gens).length;
+                    L('RAPID', { silentMs: silentMs(t0, t0 + 3000), generations: JSON.stringify(gens), superseded: superseded, pass: nGen >= 2 && superseded });
                     try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOff' }); } catch (e) {}
                     post('RESULT ' + JSON.stringify(log));
                 }
-                run();
+                // An exception inside the async chain would otherwise end the run
+                // silently and the harness would only see a timeout.
+                run().catch(function (e) { post('FAIL: probe threw ' + (e && e.stack || e) + '; log=' + JSON.stringify(log.slice(-40))); });
             })();
             """#, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
