@@ -625,18 +625,21 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 // Audible onset after the outgoing release. The tap reads the output
                 // pipeline, so the outgoing tail can still be above threshold for a few
                 // batches after `emptied`: onset is the first loud point after the first
-                // quiet one. No quiet point within 600ms = no gap at all (onset 0).
+                // quiet one. No quiet point within 600ms = no OBSERVED dip — reported as
+                // noDip with onsetTs null, never a synthesized onset at release: the
+                // caller then demands coverage through release+600ms, so a hole in the
+                // feed can't pass as "no gap" (codex diff review r2 #4).
                 function onsetAfter(tRel) {
                     var quietSeen = false;
                     for (var i = 0; i < rms.length; i++) {
                         var p = rms[i];
                         if (p.t < tRel) continue;
-                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: tRel, onsetMs: 0, dip: false };
+                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: null, onsetMs: 0, dip: false, noDip: true };
                         if (p.v < TH) quietSeen = true;
                         else if (quietSeen) return { onsetTs: p.t, onsetMs: p.t - tRel, dip: true };
                         if (p.t > tRel + 3000) break;
                     }
-                    return { onsetTs: null, onsetMs: null, dip: quietSeen };
+                    return { onsetTs: null, onsetMs: null, dip: quietSeen, noDip: false };
                 }
                 function btn(c) { return document.querySelector('.av-toggle button.' + c); }
                 var intentLeadMs = 600;
@@ -666,6 +669,8 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     var on = tRelease ? onsetAfter(tRelease) : { onsetTs: null, onsetMs: null, dip: null };
                     var w0 = tRelease - 50, w1 = on.onsetTs !== null ? on.onsetTs + 100 : tRelease + 600;
                     var cov = tRelease ? coverage(w0, w1) : { valid: false, n: 0 };
+                    // Neither an onset nor a covered no-dip span: nothing was measured.
+                    if (on.onsetTs === null && !on.noDip) cov.valid = false;
                     var start = find(evs, 'bridge', 'start'), aud = find(evs, 'bridge', 'audible');
                     var endEv = null;
                     for (var k = 0; k < evs.length; k++) if (evs[k].module === 'bridge' && (evs[k].event === 'end' || evs[k].event === 'abort')) { endEv = evs[k]; break; }
@@ -693,7 +698,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         emptiedToAudibleMs: aud ? aud.emptiedToAudibleMs : null,
                         onsetMs: cov.valid ? on.onsetMs : null,
                         silentMs: cov.valid ? silentMs(w0, w1) : null,
-                        verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE',
+                        noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE',
                         dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
                         end: endEv ? endEv.event + ':' + endEv.reason : null
                     });
