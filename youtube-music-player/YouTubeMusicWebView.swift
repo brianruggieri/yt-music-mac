@@ -556,10 +556,25 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 var rms = [];      // {t: capture ms (page timebase), v: rms, st: stamped}
                 var pcm = [];      // {t, d: Float32Array mono ~6kHz, sr}, ~12s retained
                 var pcmSamples = 0;
-                var clk = { feeds: 0, unstamped: 0, off: null, offChangedAt: 0, lat: [], breaks: [] };
-                // The mapping is trusted once the min-offset has stopped improving (no drop
-                // >2ms over the last 100 feeds); before that rows stay INCONCLUSIVE.
-                function clockOk() { return clk.off !== null && clk.feeds >= 100 && clk.feeds - clk.offChangedAt >= 100; }
+                var clk = { feeds: 0, unstamped: 0, off: null, hist: [], lat: [], breaks: [], remaps: 0, lastFeedAt: 0 };
+                // Trusted only when the offset's CUMULATIVE movement over the last 100 feeds
+                // is <= 2ms (codex diff review #1: many sub-2ms improvements used to add up
+                // to hundreds of ms while still reading "stable").
+                function clockOk() {
+                    var h = clk.hist;
+                    return clk.off !== null && h.length > 100 && Math.abs(h[h.length - 1] - h[h.length - 101]) <= 2;
+                }
+                // Every stamped sample keeps its host time (h); when the offset moves, all
+                // retained samples are re-placed with the new mapping, so no window ever
+                // mixes two mappings.
+                function remap() {
+                    clk.remaps++;
+                    for (var i = 0; i < rms.length; i++) if (rms[i].h !== null) rms[i].t = +(rms[i].h + clk.off).toFixed(1);
+                    for (var j = 0; j < pcm.length; j++) if (pcm[j].h !== null) pcm[j].t = pcm[j].h + clk.off;
+                    rms.sort(function (a, b) { return a.t - b.t; });
+                    pcm.sort(function (a, b) { return a.t - b.t; });
+                    for (var k = 0; k < clk.breaks.length; k++) clk.breaks[k].t = clk.breaks[k].h + clk.off;
+                }
                 window.__milkFeed = function (b64, firstMs, lastMs, sendMs, rate) {
                     try {
                         var now = performance.now();
@@ -568,20 +583,22 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         var f = new Float32Array(u8.buffer);
                         rate = rate > 0 ? rate : 48000;
                         var frames = f.length >> 1, t0;
+                        clk.lastFeedAt = now;
+                        var h0 = null;
                         if (firstMs > 0 && sendMs > 0) {
                             clk.feeds++;
                             var d0 = now - sendMs;
-                            if (clk.off === null || d0 < clk.off) {
-                                if (clk.off === null || clk.off - d0 > 2) clk.offChangedAt = clk.feeds;
-                                clk.off = d0;
-                            }
+                            if (clk.off === null) clk.off = d0;
+                            else if (d0 < clk.off) { clk.off = d0; remap(); }
+                            clk.hist.push(clk.off); if (clk.hist.length > 400) clk.hist.shift();
+                            h0 = firstMs;
                             t0 = firstMs + clk.off;
                             clk.lat.push(now - t0); if (clk.lat.length > 4000) clk.lat.shift();
                             // Capture discontinuity inside the batch (frames contiguous in the
                             // ring, host times not): a real hole, never silence.
                             if (lastMs > 0) {
                                 var span = lastMs - firstMs, expect = (frames - 1) / rate * 1000;
-                                if (Math.abs(span - expect) > 5) clk.breaks.push({ t: t0, ms: +(span - expect).toFixed(1) });
+                                if (Math.abs(span - expect) > 5) clk.breaks.push({ t: t0, h: firstMs, ms: +(span - expect).toFixed(1) });
                             }
                         } else { clk.unstamped++; t0 = now - frames / rate * 1000; }
                         var W = Math.max(1, Math.round(rate / 100));     // 10ms of frames
@@ -591,7 +608,8 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         for (var s0 = 0; s0 < frames; s0 += W) {
                             var e0 = Math.min(frames, s0 + W), acc = 0;
                             for (var j = s0 * 2; j < e0 * 2; j++) acc += f[j] * f[j];
-                            rms.push({ t: +(t0 + s0 / rate * 1000).toFixed(1), v: Math.sqrt(acc / ((e0 - s0) * 2)), st: firstMs > 0 });
+                            var dt = s0 / rate * 1000;
+                            rms.push({ t: +(t0 + dt).toFixed(1), h: h0 === null ? null : h0 + dt, v: Math.sqrt(acc / ((e0 - s0) * 2)), st: h0 !== null });
                         }
                         if (outOfOrder) rms.sort(function (a, b) { return a.t - b.t; });
                         while (rms.length > 30000) rms.shift();
@@ -599,7 +617,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         var stride = Math.max(1, Math.round(rate / 6000)), n = Math.floor(frames / stride);
                         var d = new Float32Array(n);
                         for (var k = 0; k < n; k++) { var idx = k * stride * 2; d[k] = (f[idx] + f[idx + 1]) * 0.5; }
-                        pcm.push({ t: t0, d: d, sr: rate / stride }); pcmSamples += n;
+                        pcm.push({ t: t0, h: h0, d: d, sr: rate / stride }); pcmSamples += n;
                         while (pcmSamples > 6000 * 12) { pcmSamples -= pcm[0].d.length; pcm.shift(); }
                     } catch (e) {}
                 };
@@ -759,6 +777,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                         onsetMs: cov.valid ? on.onsetMs : null,
                         silentMs: cov.valid ? silentMs(w0, w1) : null,
                         noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE', covWhy: cov.why || null,
+                        offAtEval: clk.off === null ? null : +clk.off.toFixed(2),
                         dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
                         end: endEv ? endEv.event + ':' + endEv.reason : null
                     });
@@ -768,7 +787,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 async function seekSettle(sec) { try { v().currentTime = sec; } catch (e) {} await sleep(2500); }
                 async function run() {
                     post('probe installed on ' + location.pathname);
-                    setInterval(function () { var x = v(); post('hb ' + (x ? 'rs=' + x.readyState + ' paused=' + x.paused + ' ct=' + x.currentTime.toFixed(1) : 'novideo') + ' rms=' + rms.length + ' log=' + log.length + ' vis=' + document.visibilityState); }, 5000);
+                    setInterval(function () { var x = v(); post('hb ' + (x ? 'rs=' + x.readyState + ' paused=' + x.paused + ' ct=' + x.currentTime.toFixed(1) : 'novideo') + ' rms=' + rms.length + ' feeds=' + clk.feeds + ' feedAgo=' + (clk.lastFeedAt ? Math.round(performance.now() - clk.lastFeedAt) : -1) + ' clockOk=' + clockOk() + ' log=' + log.length + ' vis=' + document.visibilityState); }, 5000);
                     await sleep(8000);
                     if (!/watch/.test(location.pathname)) { post('navigating to watch page'); location.href = 'https://music.youtube.com/watch?v=i3Jv9fNPjgk'; return; }
                     for (var i = 0; i < 40 && !(v() && v().readyState >= 3 && !v().paused && v().currentTime > 2); i++) {
@@ -841,7 +860,18 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     var ls = col(function (e) { return e.phase === 'seek' && !/^warm-/.test(e.kind); }, 'seekMs');
                     var wp = col(function (e) { return e.phase === 'play' && /^warm-/.test(e.kind); }, 'playMs');
                     L('SEEKTIMING', { warmSeekN: ws.length, warmSeekP50: pct(ws, 0.5), warmSeekP90: pct(ws, 0.9), liveSeekN: ls.length, liveSeekP50: pct(ls, 0.5), warmPlayN: wp.length, warmPlayP50: pct(wp, 0.5) });
-                    L('CLOCK', { ok: clockOk(), feeds: clk.feeds, unstamped: clk.unstamped, offMs: clk.off === null ? null : +clk.off.toFixed(2), offStableFeeds: clk.feeds - clk.offChangedAt, breaks: clk.breaks.length, deliveryLatP50: pct(clk.lat, 0.5), deliveryLatP95: pct(clk.lat, 0.95), deliveryLatMax: pct(clk.lat, 1) });
+                    // A row evaluated under a mapping that has since moved >2ms measured the
+                    // wrong interval: downgrade it rather than report it VALID.
+                    log.forEach(function (e) {
+                        if (!/^ROW /.test(e.tag) || e.verdict !== 'VALID' || e.offAtEval === null) return;
+                        if (Math.abs(clk.off - e.offAtEval) > 2) { e.verdict = 'INCONCLUSIVE'; e.covWhy = 'clock-moved'; e.onsetMs = null; e.silentMs = null; }
+                    });
+                    var h = clk.hist;
+                    L('CLOCK', { ok: clockOk(), feeds: clk.feeds, unstamped: clk.unstamped, offMs: clk.off === null ? null : +clk.off.toFixed(2),
+                        moved100Ms: h.length > 100 ? +Math.abs(h[h.length - 1] - h[h.length - 101]).toFixed(2) : null, remaps: clk.remaps,
+                        breaks: clk.breaks.length, deliveryLatP50: pct(clk.lat, 0.5), deliveryLatP95: pct(clk.lat, 0.95), deliveryLatMax: pct(clk.lat, 1),
+                        points: rms.length, firstPointT: rms.length ? rms[0].t : null, lastPointT: rms.length ? rms[rms.length - 1].t : null,
+                        lastFeedAgoMs: clk.lastFeedAt ? Math.round(performance.now() - clk.lastFeedAt) : null });
                     try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOff' }); } catch (e) {}
                     post('RESULT ' + JSON.stringify(log));
                 }
@@ -979,7 +1009,19 @@ struct YouTubeMusicWebView: NSViewRepresentable {
         /// run only while active") — not just the feed — and "Try again" (modeOff->modeOn)
         /// can recreate a silent/denied tap.
         @MainActor private func updateCapture() {
-            let shouldCapture = modeActive && appActive && !windowMiniaturized && trackPlaying
+            var shouldCapture = modeActive && appActive && !windowMiniaturized && trackPlaying
+            #if DEBUG
+            // Toggle probe runs (YTM_TOGGLE_PROBE=1) measure exactly the moments these gates
+            // close: every toggle pauses the track, and the app losing frontmost stops the
+            // feed. Probe run u3 lost its feed for good at the first toggle (RMS frozen at
+            // 485 points, every row "no-points"). Hold capture on for the whole probe run.
+            let probeHold = ProcessInfo.processInfo.environment["YTM_TOGGLE_PROBE"] == "1"
+            if probeHold { shouldCapture = modeActive }
+            if probeHold && shouldCapture != (feedTimer != nil) {
+                NSLog("PERFPROBE: capture %@ (mode=%d active=%d mini=%d playing=%d)", shouldCapture ? "on" : "off",
+                      modeActive ? 1 : 0, appActive ? 1 : 0, windowMiniaturized ? 1 : 0, trackPlaying ? 1 : 0)
+            }
+            #endif
             guard let webView else { return }
             if shouldCapture {
                 if audioTap == nil {
@@ -987,6 +1029,9 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     do {
                         try tap.start()
                     } catch {
+                        #if DEBUG
+                        NSLog("PERFPROBE: tap start failed: %@", String(describing: error))
+                        #endif
                         // A start() throw is a SETUP failure (no WebKit audio child yet,
                         // PID-translate miss, aggregate-device error) — NOT a TCC denial
                         // (denial surfaces as silent capture, not a throw). Report a generic,
