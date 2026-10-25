@@ -23,6 +23,10 @@
     try {
         if (!('bridge' in flags)) flags.bridge = true;
         if (!('loudness' in flags)) flags.loudness = true;
+        // Warm RUN (spec Revision 3a): a warm bridge plays silently during hover so no
+        // seek is left for swap-out. Default OFF until the R12' release gate (Now
+        // Playing, media keys, CPU) passes in-app; off == the Revision 2 build.
+        if (!('warmRun' in flags)) flags.warmRun = false;
     } catch (e) {}
 
     // ---- telemetry ---------------------------------------------------------------
@@ -530,7 +534,7 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06 };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400 };
     var bridge = null;                          // at most one live bridge, ever
     // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
     // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
@@ -640,6 +644,20 @@
             try { l[0].removeEventListener(l[1], l[2], l[3]); } catch (e) {}
         });
         w.warmListeners = [];
+        warmRunDrop(w);
+    }
+
+    // The warm run's own watcher + maintenance tick (R9'). Dropped on adopt, discard and
+    // run failure; bumping runOp means a continuation already queued (a `seeked`, a
+    // play() promise) finds its operation gone and does nothing.
+    function warmRunDrop(w) {
+        w.runOp = (w.runOp || 0) + 1;
+        try { if (w.runTick) clearInterval(w.runTick); } catch (e) {}
+        w.runTick = null;
+        (w.warmRunListeners || []).forEach(function (l) {
+            try { l[0].removeEventListener(l[1], l[2], l[3]); } catch (e) {}
+        });
+        w.warmRunListeners = [];
     }
 
     // One record shape for both paths, so the shared build and teardown never branch
@@ -783,6 +801,37 @@
         el.src = rec.url;
     }
 
+    // Seek/play timing (R14): every seek the bridge issues, warm or live, goes through
+    // here so `seek-timing` can report request->seeked, and play request->resolve.
+    // seekLeadS is to be set from the measured warm medians, not assumed.
+    function bridgeSeekTimingInstall(rec) {
+        if (rec.seekTimingOn) return;
+        rec.seekTimingOn = true;
+        bridgeListen(rec, rec.el, 'seeked', function () {
+            if (!rec.seekReqTs || rec.seekedTs) return;
+            rec.seekedTs = performance.now();
+            emit('bridge', 'seek-timing', {
+                phase: 'seek', kind: rec.seekKind, warm: !rec.live || !!rec.warm, token: rec.token || null,
+                generation: rec.generation || null, seekMs: Math.round(rec.seekedTs - rec.seekReqTs),
+                seekReqTs: Math.round(rec.seekReqTs), seekedTs: Math.round(rec.seekedTs)
+            });
+        });
+    }
+    function bridgeSeek(rec, target, kind) {
+        bridgeSeekTimingInstall(rec);
+        rec.seekKind = kind; rec.seekReqTs = performance.now(); rec.seekedTs = 0;
+        rec.el.currentTime = target;
+    }
+    function bridgePlayTiming(rec, kind) {
+        rec.playResolvedTs = performance.now();
+        emit('bridge', 'seek-timing', {
+            phase: 'play', kind: kind, warm: !rec.live || !!rec.warm, token: rec.token || null,
+            generation: rec.generation || null, playMs: Math.round(rec.playResolvedTs - rec.playReqTs),
+            playReqTs: Math.round(rec.playReqTs), playResolvedTs: Math.round(rec.playResolvedTs),
+            seekReqTs: rec.seekReqTs ? Math.round(rec.seekReqTs) : null, seekedTs: rec.seekedTs ? Math.round(rec.seekedTs) : null
+        });
+    }
+
     // Live-only lifetime: the hard backstop and the guards that make the bridge wrong
     // to hear. The swap's own pause/emptied/seeking on the main element are NOT
     // teardown signals — only intent that makes the bridge wrong to hear.
@@ -808,10 +857,15 @@
     // an interruption (WebKit can interrupt silent playback): stop rather than carry a
     // dead bridge into the alignment hold, which would silence the incoming stream
     // against nothing (r2 #3). Teardown removes these listeners before its own pause().
-    function bridgeWatchPlayback(b) {
+    //
+    // seedPlaying (R15): a running-ready warm bridge is adopted while ALREADY playing, so
+    // no fresh `playing` will come. bridgeAdopt has just proven fulfilled play, !paused,
+    // !seeking and readyState >= 3, which is exactly what playingTs asserts; a later
+    // seeking/waiting still clears it through the same guards.
+    function bridgeWatchPlayback(b, opts) {
         if (b.watching) return;
         b.watching = true;
-        b.playingTs = 0;
+        b.playingTs = (opts && opts.seedPlaying) ? performance.now() : 0;
         bridgeListen(b, b.el, 'playing', function () {
             if (!b.playingTs) b.playingTs = performance.now();
             bridgeEmitAudible(b);
@@ -823,7 +877,13 @@
         ['seeking', 'waiting'].forEach(function (ev) {
             bridgeListen(b, b.el, ev, function () { b.playingTs = 0; });
         });
-        bridgeListen(b, b.el, 'pause', function () { bridgeStop(b, 'bridge-paused'); });
+        bridgeListen(b, b.el, 'pause', function () {
+            // A pause the warm owner issued itself (normalization at adopt) can still be
+            // in the event queue: it is not an interruption. (Classified by the record's
+            // first pause listener; see warmBuild.)
+            if (b.pauseWasOwn) return;
+            bridgeStop(b, 'bridge-paused');
+        });
     }
 
     // Emitted once the bridge is really producing audio: the play() promise has
@@ -864,7 +924,7 @@
             // reported currentTime barely moves in the ~15-30ms between play() and
             // release (measured), so this is where the release-time reading lands.
             target += bridgeTune.primeLeadS;
-            if (Math.abs(b.el.currentTime - target) > bridgeTune.primeDriftS) b.el.currentTime = target;
+            if (Math.abs(b.el.currentTime - target) > bridgeTune.primeDriftS) bridgeSeek(b, target, 'run-silent');
             b.el.volume = 0;                // owned element: the accessor passes through natively
             var gone = false;
             var go = function () {
@@ -874,10 +934,12 @@
                 // Release beat the seek: too late for a silent run, start normally.
                 if (swap.released) { b.running = false; return bridgeMaybeStart(b); }
                 bridgeWatchPlayback(b);
+                b.playReqTs = performance.now();
                 var p = b.el.play();
                 emit('bridge', 'run-silent', { generation: b.generation, warm: !!b.warm, pos: +b.el.currentTime.toFixed(3), waitMs: Math.round(performance.now() - now) });
                 var ok = function () {
                     if (bridge !== b || b.stopped) return;
+                    bridgePlayTiming(b, 'run-silent');
                     b.runOk = true;
                     if (b.playRequested) { b.started = true; bridgeEmitAudible(b); }
                 };
@@ -915,13 +977,14 @@
             // A warm bridge was primed at adopt so its seek is already done; re-seeking
             // a near-identical position would throw that away for nothing.
             var seeked = false;
-            if (Math.abs(b.el.currentTime - stopPos) > bridgeTune.primeDriftS) { b.el.currentTime = stopPos; seeked = true; }
+            if (Math.abs(b.el.currentTime - stopPos) > bridgeTune.primeDriftS) { bridgeSeek(b, stopPos, 'start'); seeked = true; }
             if (!bridgeCovers(b.sb, stopPos)) { bridgeCoverageMiss(b, b.retentionRef, b.sb, stopPos); return bridgeStop(b, 'stop-not-buffered'); }
             var main = mainVideo();
             if (main && 'preservesPitch' in b.el) b.el.preservesPitch = main.preservesPitch;
             b.el.volume = b.volume;         // owned element: the accessor passes through natively
             bridgeWatchPlayback(b);
             b.playRequested = true;         // before play(): a handover during the pending promise must still tear down
+            b.playReqTs = performance.now();
             var p = b.el.play();
             var now = performance.now();
             emit('bridge', 'start', {
@@ -934,6 +997,7 @@
                 // must read as an ABORT in telemetry (a silent bridge is not a bridge).
                 p.then(function () {
                     if (bridge !== b || b.stopped) return;
+                    bridgePlayTiming(b, 'start');
                     b.started = true;
                     bridgeEmitAudible(b);
                 }, function () { bridgeStop(b, 'play-rejected'); });
@@ -963,7 +1027,7 @@
             // which is far worse than a few tens of ms of misalignment. Beyond the cap
             // the content would audibly jump or repeat, so it is still corrected.
             if (Math.abs(driftMs) > bridgeTune.runDriftMaxS * 1000) {
-                b.el.currentTime = stopPos; seeked = true;
+                bridgeSeek(b, stopPos, 'unmute-reseek'); seeked = true;
                 // `seeking` is queued, so invalidate synchronously: the audible check
                 // right below must not see the pre-seek `playing`.
                 b.playingTs = 0; b.reseeked = true;
@@ -1005,7 +1069,11 @@
         if (w) {
             if (w.idleTimer) { clearTimeout(w.idleTimer); w.idleTimer = null; }
             var stale = warmStaleReason(w);
-            if (!stale) return;
+            if (!stale) {
+                // A ready build from before the flag went on starts running now.
+                if (flags.warmRun && w.state === 'ready' && !w.runEver) warmRunStart(w);
+                return;
+            }
             warmDiscard(w, stale);
         }
         // Mid-swap the outgoing stream is about to go away: warming it would only
@@ -1020,6 +1088,18 @@
         var w = bridgeRecord(g.st, g.ms);
         w.token = ++warmToken; w.state = 'building'; w.intent = kind;
         w.idleTimer = null; w.ageTimer = null; w.warmListeners = [];
+        w.warmRunListeners = []; w.runTick = null; w.runOp = 0; w.ownPauses = 0;
+        // Silent from creation: nothing under the warm owner ever writes a non-zero
+        // volume; only the live unmute/start after release does (R9').
+        try { w.el.volume = 0; } catch (e) {}
+        // First pause listener on the element, and it outlives adopt: classifies every
+        // pause event as ours (counted in warmPauseOwn) or an interruption, whichever
+        // watcher (warm or live) is installed when the event lands. Without it, an own
+        // pause queued across adopt went unconsumed and later swallowed a real one.
+        bridgeListen(w, w.el, 'pause', function () {
+            w.pauseWasOwn = w.ownPauses > 0;
+            if (w.pauseWasOwn) w.ownPauses--;
+        });
         warm = w;
         try {
             // Absolute deadline from build START, so a construction that never finishes
@@ -1036,8 +1116,262 @@
                     token: w.token, intent: w.intent, buildMs: Math.round(w.builtTs - w.buildTs),
                     bytes: w.bytes, chunks: w.chunksAtBuild
                 });
+                if (flags.warmRun) warmRunStart(w);
             });
         } catch (e) { warmDiscard(w, 'build-threw'); }
+    }
+
+    // ---- warm run (R9' / R10' / R11', gated by flags.warmRun) -------------------------
+    // Measured in-app (u2): with the warm build done, the residual is the SEEK. Priming
+    // the paused, hidden MSE <audio> at swap-out did not land before release (35-41ms
+    // away), so every warm switch waited for it. A warm-running bridge does its seeks
+    // during hover, where they cost nothing audible: seek to the main position + lead,
+    // play at volume 0, and keep it aligned. At swap-out it is already playing, so the
+    // release only has to unmute.
+    //
+    // Ownership: everything here runs only while `warm === w && w.state === 'ready'`.
+    // It never reads swap.* and never treats the record as the live bridge. Every async
+    // continuation carries (token, runOp); warmRunDrop (adopt, discard, failure) bumps
+    // runOp, so nothing queued here can act after the record changes owner.
+    // Learned seek lead (s), page-wide, per start class; null = seekLeadS. Measured
+    // (headless WebKit): the settled offset after seek+play differs by class: the first
+    // play of a freshly built element loses ~220-310ms, a re-play after pause+seek
+    // ~490-560ms. One shared lead oscillated between the two.
+    var warmLead = { fresh: null, replay: null };
+    // When the main element last (re)started running: its own clock holds ~70ms after a
+    // resume and ~140-180ms after a seek (measured, settling within ~250ms), so a run
+    // aligned to it sooner aims at a moving target. 0 = not observed (long settled),
+    // -1 = stopped since. Passive: only the warm run reads it.
+    var mainRunSince = 0;
+    document.addEventListener('playing', function (e) { if (isMainVideo(e.target) && !e.target.paused) mainRunSince = performance.now(); }, true);
+    document.addEventListener('seeked', function (e) { if (isMainVideo(e.target) && !e.target.paused) mainRunSince = performance.now(); }, true);
+    ['pause', 'waiting', 'seeking', 'emptied', 'loadstart'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) { if (isMainVideo(e.target)) mainRunSince = -1; }, true);
+    });
+    function warmRunOwns(w) { return warm === w && w.state === 'ready' && !!w.runActive; }
+    function warmOpLive(w, token, op) { return warmRunOwns(w) && w.token === token && w.runOp === op; }
+
+    function warmRunListen(w, target, type, fn, capture) {
+        var wrapped = function (e) {
+            try { fn(e); } catch (err) { warmDiscard(w, 'warm-run-threw'); }
+        };
+        try {
+            target.addEventListener(type, wrapped, !!capture);
+            w.warmRunListeners.push([target, type, wrapped, !!capture]);
+        } catch (e) {}
+    }
+
+    // Eligible to run alongside: the main element is producing audio at 1x and the
+    // position tracker is following it (estimatePos is what the run aligns to).
+    function warmMainEligible(m) {
+        return !!m && !m.paused && !m.seeking && m.readyState >= 3 && m.playbackRate === 1 &&
+            pos.el === m && pos.advancing;
+    }
+
+    // Our own pause: counted so the watchers can tell it from an interruption.
+    function warmPauseOwn(w) {
+        try {
+            if (!w.el.paused) { w.ownPauses = (w.ownPauses || 0) + 1; w.el.pause(); }
+        } catch (e) {}
+    }
+
+    function warmRunStart(w) {
+        if (!flags.warmRun || !flags.bridge || w.runActive || warm !== w || w.state !== 'ready') return;
+        w.runActive = true; w.runEver = true;
+        w.reseeks = 0; w.playOk = false; w.seekPending = false; w.playPending = false;
+        w.driftRef = null; w.driftRefTs = 0; w.settledOp = -1; w.runLead = warmLeadS('fresh'); w.runClass = 'fresh';
+        try { w.el.volume = 0; } catch (e) {}
+        bridgeSeekTimingInstall(w);         // first, so seekedTs is stamped before the run's own seeked handler
+        var el = w.el;
+        // Warm-only watcher: an unexpected pause marks the run not ready (the tick
+        // re-arms it); it never routes through live teardown.
+        warmRunListen(w, el, 'pause', function () {
+            if (w.pauseWasOwn) return;
+            if (!warmRunOwns(w)) return;
+            w.runOp++; w.playOk = false; w.seekPending = false; w.playPending = false;
+            w.reseeks++;                    // interruptions share the re-seek budget: no restart loop
+            emit('bridge', 'warm-run-invalidate', { token: w.token, reason: 'bridge-paused' });
+            if (w.reseeks > bridgeTune.warmMaxReseeks) warmDiscard(w, 'warm-interrupted');
+        });
+        warmRunListen(w, el, 'seeked', function () { warmOnSeeked(w); });
+        // Main-element lifecycle: invalidate on anything that stops or moves its audio,
+        // re-arm from its CURRENT state (no waiting for a fresh `playing`).
+        ['pause', 'waiting', 'seeking', 'emptied', 'loadstart'].forEach(function (ev) {
+            warmRunListen(w, document, ev, function (e) {
+                if (isMainVideo(e.target)) warmInvalidate(w, 'main-' + ev);
+            }, true);
+        });
+        warmRunListen(w, document, 'ratechange', function (e) {
+            if (!isMainVideo(e.target)) return;
+            if (e.target.playbackRate !== w.runRate) warmInvalidate(w, 'main-ratechange');
+            warmEnsureRunning(w);
+        }, true);
+        ['seeked', 'playing', 'canplay', 'timeupdate'].forEach(function (ev) {
+            warmRunListen(w, document, ev, function (e) {
+                if (isMainVideo(e.target)) warmEnsureRunning(w);
+            }, true);
+        });
+        w.runTick = setInterval(function () {
+            try { warmRunTick(w); } catch (e) { warmDiscard(w, 'warm-run-threw'); }
+        }, bridgeTune.warmTickMs);
+        warmEnsureRunning(w);
+    }
+
+    // Play rejected (or similar): stop running but keep the record as a plain warm
+    // build, so adopt still has the Revision 2 prime path.
+    function warmRunStop(w, reason) {
+        warmRunDrop(w);
+        w.runActive = false; w.playOk = false; w.seekPending = false; w.playPending = false;
+        warmPauseOwn(w);
+        emit('bridge', 'warm-run-stop', { token: w.token, reason: reason });
+    }
+
+    function warmInvalidate(w, reason) {
+        if (!warmRunOwns(w)) return;
+        var was = w.playOk || w.playPending || w.seekPending || !w.el.paused;
+        w.runOp++; w.seekPending = false; w.playPending = false; w.playOk = false;
+        warmPauseOwn(w);
+        if (was) emit('bridge', 'warm-run-invalidate', { token: w.token, reason: reason });
+    }
+
+    function warmRunTick(w) {
+        if (warm !== w || w.state !== 'ready') return;
+        if (!flags.warmRun || !flags.bridge) return warmDiscard(w, 'flag-off');
+        if (!w.runActive) return;
+        // preservesPitch has no event: compare on every tick.
+        var m = mainVideo();
+        if (m && 'preservesPitch' in m && (w.playOk || w.playPending) && m.preservesPitch !== w.runPitch) warmInvalidate(w, 'main-pitch');
+        warmEnsureRunning(w);
+    }
+
+    function warmEnsureRunning(w) {
+        if (!warmRunOwns(w)) return;
+        var stale = warmStaleReason(w);
+        if (stale) return warmDiscard(w, stale);
+        var m = mainVideo(), el = w.el;
+        if (!warmMainEligible(m)) {
+            if (w.playOk || w.playPending || w.seekPending || !el.paused) warmInvalidate(w, warmIneligibleReason(m));
+            return;
+        }
+        if (w.seekPending || w.playPending) return;   // one operation at a time
+        var now0 = performance.now();
+        // Eligible again without a `playing` (R10': re-arm from state): settle from now.
+        if (mainRunSince < 0) mainRunSince = now0;
+        if (mainRunSince > 0 && now0 - mainRunSince < bridgeTune.warmMainSettleMs) return;
+        if (!w.playOk || el.paused) return warmSeekPlay(w, 'start');
+        if (el.seeking || el.readyState < 3) return;  // stalled: not running-ready, may recover
+        var now = performance.now();
+        if (now - w.playResolvedTs < bridgeTune.warmSettleMs) return;
+        var drift = el.currentTime - estimatePos();
+        w.driftMs = Math.round(drift * 1000);
+        // Act on SETTLED drift only. Measured (WebKit): after play() the element's clock
+        // holds once for ~80-100ms some 300-450ms in, then runs steadily at a fixed
+        // offset. A drift read before that is not the offset the listener will hear,
+        // and correcting it chases noise (re-seek loop into the cap).
+        if (w.driftRef === null || Math.abs(drift - w.driftRef) > bridgeTune.warmStableS) { w.driftRef = drift; w.driftRefTs = now; return; }
+        if (now - w.driftRefTs < bridgeTune.warmStableMs) return;
+        if (Math.abs(drift) <= bridgeTune.warmDriftS) {
+            if (w.settledOp !== w.runOp) {
+                w.settledOp = w.runOp;
+                emit('bridge', 'warm-ready', {
+                    token: w.token, driftMs: w.driftMs, reseeks: w.reseeks, leadMs: Math.round(w.runLead * 1000),
+                    sinceBuildMs: Math.round(now - w.buildTs)
+                });
+            }
+            return;
+        }
+        if (w.reseeks >= bridgeTune.warmMaxReseeks) return warmDiscard(w, 'warm-drift');
+        w.reseeks++;
+        // The settled miss is the lead error (seek + play + clock start-up differ from
+        // the lead). Learn it page-wide, like the alignment hold's adaptive lead, so the
+        // next seek (this lifetime or the next hover's) lands closer.
+        if (bridgeTune.seekLeadAdapt) warmLead[w.runClass] = Math.min(1, Math.max(0, w.runLead - drift));
+        warmSeekPlay(w, 'drift');
+    }
+    function warmLeadS(cls) { var l = warmLead[cls || 'fresh']; return l === null ? bridgeTune.seekLeadS : l; }
+    function warmIneligibleReason(m) {
+        if (!m) return 'main-missing';
+        if (m.paused) return 'main-paused';
+        if (m.seeking) return 'main-seeking';
+        if (m.playbackRate !== 1) return 'main-rate';
+        if (m.readyState < 3) return 'main-ready-state';
+        return 'main-not-advancing';
+    }
+
+    function warmSeekPlay(w, why) {
+        var el = w.el, op = ++w.runOp;
+        w.driftRef = null; w.driftRefTs = 0;
+        warmPauseOwn(w);
+        w.playOk = false; w.playPending = false;
+        try { el.volume = 0; } catch (e) {}
+        var cls = w.played ? 'replay' : 'fresh';
+        var lead = warmLeadS(cls), target = estimatePos() + lead;
+        if (!bridgeCovers(w.sb, target)) return warmDiscard(w, 'run-not-covering');
+        w.seekPending = true; w.seekOp = op; w.runWhy = why; w.runLead = lead; w.runClass = cls;
+        bridgeSeek(w, target, 'warm-' + why);
+        if (!el.seeking) warmOnSeeked(w);
+    }
+
+    function warmOnSeeked(w) {
+        if (!w.seekPending || w.seekOp !== w.runOp || !warmRunOwns(w)) return;
+        w.seekPending = false;
+        warmPlay(w, w.runOp);
+    }
+
+    function warmPlay(w, op) {
+        var m = mainVideo();
+        if (!warmMainEligible(m)) return;   // the next ensure re-seeks from fresh state
+        var el = w.el, token = w.token;
+        // Copy the main element's playback config before play, rate only at 1x.
+        try { if ('preservesPitch' in el && 'preservesPitch' in m) el.preservesPitch = m.preservesPitch; } catch (e) {}
+        w.runPitch = m.preservesPitch;
+        try { el.playbackRate = 1; } catch (e) {}
+        w.runRate = 1;
+        try { el.volume = 0; } catch (e) {}
+        w.playPending = true; w.playReqTs = performance.now();
+        var ok = function () {
+            if (!warmOpLive(w, token, op)) return;
+            w.playPending = false; w.playOk = true; w.played = true;
+            bridgePlayTiming(w, 'warm-' + w.runWhy);
+            emit('bridge', 'warm-run', {
+                token: w.token, why: w.runWhy, cls: w.runClass, leadMs: Math.round(w.runLead * 1000), reseeks: w.reseeks,
+                seekMs: w.seekedTs ? Math.round(w.seekedTs - w.seekReqTs) : null, playMs: Math.round(w.playResolvedTs - w.playReqTs)
+            });
+        };
+        var bad = function () {
+            if (!warmOpLive(w, token, op)) return;
+            warmRunStop(w, 'play-rejected');
+        };
+        var p = el.play();
+        if (p && typeof p.then === 'function') p.then(ok, bad);
+        else ok();
+    }
+
+    // R11': running-ready is proven at adopt, never assumed. Evaluated synchronously.
+    function warmRunReadiness(w, posAtOut) {
+        if (!w.runEver) return { ready: false, reason: 'not-running' };
+        if (!w.runActive) return { ready: false, reason: 'run-stopped' };
+        if (!flags.warmRun) return { ready: false, reason: 'flag-off' };
+        if (w.seekPending) return { ready: false, reason: 'seek-pending' };
+        if (w.playPending) return { ready: false, reason: 'play-pending' };
+        if (!w.playOk) return { ready: false, reason: 'play-not-fulfilled' };
+        var el = w.el;
+        if (el.paused) return { ready: false, reason: 'paused' };
+        if (el.ended) return { ready: false, reason: 'ended' };
+        if (el.seeking) return { ready: false, reason: 'seeking' };
+        if (el.readyState < 3) return { ready: false, reason: 'ready-state-' + el.readyState };
+        var ct = el.currentTime, runway = 0;
+        try {
+            var r = el.buffered;
+            for (var i = 0; i < r.length; i++) if (ct >= r.start(i) && ct <= r.end(i)) runway = r.end(i) - ct;
+        } catch (e) {}
+        if (runway < bridgeTune.minRunway) return { ready: false, reason: 'no-runway' };
+        var driftMs = Math.round((ct - posAtOut) * 1000);
+        if (Math.abs(driftMs) > bridgeTune.runDriftMaxS * 1000) return { ready: false, reason: 'drift', driftMs: driftMs };
+        // Stricter than R11' as written: the element clock must also have settled (see
+        // warmEnsureRunning), or an in-range drift can still jump ~100ms after unmute.
+        if (bridgeTune.warmRequireSettled && w.settledOp !== w.runOp) return { ready: false, reason: 'unsettled', driftMs: driftMs };
+        return { ready: true, driftMs: driftMs };
     }
 
     function warmArmIdle(w) {
@@ -1083,7 +1417,10 @@
     }
 
     function bridgeAdopt(w, generation, g, posAtOut) {
+        // Readiness is judged on the warm record as it stands, before ownership moves.
+        var rr = warmRunReadiness(w, posAtOut);
         warm = null; w.state = 'adopted';
+        // R15 step 1: warm watcher + tick gone, every queued warm continuation dead.
         warmDropOwn(w);
         var now = performance.now();
         w.live = true; w.warm = true;
@@ -1091,15 +1428,42 @@
         w.volume = g.vol;                   // frozen now, same as the cold path
         w.outTs = now; w.adoptMs = Math.round(now - swap.outTs);
         bridge = w;
+        if (rr.ready) {
+            // R11'/R15: adopt the RUNNING element as-is. No seek: that seek is exactly
+            // what release used to wait for. Step 2: live guards, seeded from the
+            // playback just proven. Step 3: running-start state; runOk only from a
+            // fulfilled play.
+            bridgeWatchPlayback(w, { seedPlaying: true });
+            w.started = false; w.playRequested = false;
+            w.running = true; w.runPending = false; w.runOk = !!w.playOk;
+            bridgeArmLive(w);
+            emit('bridge', 'warm-adopt', {
+                generation: generation, token: w.token, adoptMs: w.adoptMs,
+                ageMs: Math.round(now - w.builtTs), running: true, driftMs: rr.driftMs
+            });
+            return bridgeMaybeStart(w);     // pre-release: nothing to do; release unmutes
+        }
+        if (w.runEver) {
+            // Not running-ready: normalize to a paused, silent, never-started record,
+            // then take the Revision 2 prime path. The pause is ours (counted), so the
+            // live pause guard installed later does not read it as an interruption.
+            w.runOp++;
+            try { w.el.volume = 0; } catch (e) {}
+            warmPauseOwn(w);
+            w.running = false; w.runPending = false; w.runOk = false; w.playOk = false;
+            w.playingTs = 0; w.reseeked = false; w.unmuteTs = 0;
+        }
         bridgeArmLive(w);
         // Prime the seek while paused, so it lands before release (~30-50ms away) and
         // the start needs no seek at all. Lead = median out->emptied.
         var primed = posAtOut + bridgeTune.primeLeadS;
-        try { w.el.currentTime = primed; } catch (e) {}
-        emit('bridge', 'warm-adopt', {
+        try { bridgeSeek(w, primed, 'prime'); } catch (e) {}
+        var adoptEv = {
             generation: generation, token: w.token, adoptMs: w.adoptMs,
             ageMs: Math.round(now - w.builtTs), primedPos: +primed.toFixed(3)
-        });
+        };
+        if (w.runEver) { adoptEv.running = false; adoptEv.notReadyReason = rr.reason; if (rr.driftMs !== undefined) adoptEv.driftMs = rr.driftMs; }
+        emit('bridge', 'warm-adopt', adoptEv);
         bridgeMaybeStart(w);
     }
 
@@ -1590,8 +1954,42 @@
         bridgeTuning: bridgeTune,
         ownedMedia: ownedMedia,
         swapState: function () { return { generation: swap.generation, active: swap.active, released: swap.released, handoverSeen: swap.handoverSeen }; },
-        warmState: function () { return warm ? { token: warm.token, state: warm.state } : null; }
+        warmState: function () {
+            var w = warm;
+            if (!w) return null;
+            var out = { token: w.token, state: w.state };
+            if (w.runEver) {
+                var rr = warmRunReadiness(w, estimatePos());
+                out.runActive = !!w.runActive; out.runReady = rr.ready; out.notReadyReason = rr.reason || null;
+                out.driftMs = rr.driftMs === undefined ? null : rr.driftMs; out.reseeks = w.reseeks;
+                out.playOk = !!w.playOk; out.seekPending = !!w.seekPending; out.playPending = !!w.playPending;
+                out.leadMs = Math.round((w.runLead || 0) * 1000);
+            }
+            out.el = w.el;
+            return out;
+        }
     };
+
+    // Live kill switch for the warm run (R12'): turning it off tears down a warm
+    // bridge that has run, through the warm exit; turning it on starts a ready one.
+    // Accessor install fails on a frozen seed — then the maintenance tick's flag check
+    // is the backstop.
+    try {
+        var warmRunOn = !!flags.warmRun;
+        Object.defineProperty(flags, 'warmRun', {
+            configurable: true, enumerable: true,
+            get: function () { return warmRunOn; },
+            set: function (v) {
+                warmRunOn = !!v;
+                try {
+                    var w = warm;
+                    if (!w) return;
+                    if (!warmRunOn) { if (w.runEver) warmDiscard(w, 'flag-off'); }
+                    else if (w.state === 'ready' && !w.runEver) warmRunStart(w);
+                } catch (e) {}
+            }
+        });
+    } catch (e) {}
 
     emit('foundation', 'installed', {});
 })();
