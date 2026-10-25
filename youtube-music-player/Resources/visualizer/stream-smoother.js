@@ -179,7 +179,8 @@
             if (typeof mime === 'string' && mime.indexOf('audio/') === 0) {
                 buffers.set(sb, {
                     mime: mime, ms: this, chunks: [], bytes: 0,
-                    pending: null, replayable: true, lastAppendTs: 0
+                    pending: null, replayable: true, lastAppendTs: 0,
+                    sb: sb, diag: { appends: 0, skipped: 0, changeTypes: 0, abortsIdle: 0, abortsUpdating: 0, removes: 0, lastRemove: null, createdTs: Math.round(performance.now()) }
                 });
                 sb.addEventListener('updateend', function () {
                     var st = bufState(sb);
@@ -215,7 +216,9 @@
                 var st = bufState(this);
                 if (st) {
                     retainedTotal -= st.bytes;
-                    buffers.set(this, { mime: mime, ms: st.ms, chunks: [], bytes: 0, pending: null, replayable: true, lastAppendTs: 0 });
+                    var dg = st.diag || {}; dg.changeTypes = (dg.changeTypes || 0) + 1; dg.lastChangeTypeTs = Math.round(performance.now());
+                    buffers.set(this, { mime: mime, ms: st.ms, chunks: [], bytes: 0, pending: null, replayable: true, lastAppendTs: 0, sb: this, diag: dg });
+                    emit('retention', 'reset-changetype', { mime: mime, droppedBytes: st.bytes });
                 }
             } catch (e) {}
             return r;
@@ -239,11 +242,22 @@
             var st = bufState(this);
             if (st) {
                 st.pending = null;
+                if (st.diag) { if (wasUpdating) st.diag.abortsUpdating++; else st.diag.abortsIdle++; }
                 if (wasUpdating) { st.replayable = false; emit('retention', 'abort-nonreplayable', {}); }
             }
         } catch (e) {}
         return r;
     };
+
+    // Passive: counts YT's own range removals (diagnostics for coverage misses).
+    var origRemove = SourceBuffer.prototype.remove;
+    if (origRemove) {
+        SourceBuffer.prototype.remove = function (a, b) {
+            var r = origRemove.apply(this, arguments);
+            try { var st = bufState(this); if (st && st.diag) { st.diag.removes++; st.diag.lastRemove = [+(+a).toFixed(2), b === Infinity ? 'inf' : +(+b).toFixed(2)]; } } catch (e) {}
+            return r;
+        };
+    }
 
     var origAppendBuffer = SourceBuffer.prototype.appendBuffer;
     SourceBuffer.prototype.appendBuffer = function (data) {
@@ -269,6 +283,7 @@
         // Pending becomes visible only after the native call returned without throwing.
         try {
             if (st) {
+                if (st.diag) { st.diag.appends++; if (!copy || nonDefault) st.diag.skipped++; }
                 if (nonDefault) { st.replayable = false; }
                 else if (copy) { st.pending = copy; st.lastAppendTs = performance.now(); }
             }
@@ -442,6 +457,8 @@
             onOutsideBoundary();                  // resource boundary outside a swap: compensation resets unconditionally
         }
     }, true);
+    var srcChanges = 0;          // diagnostics: main-element loads (re-attaches) seen
+    document.addEventListener('loadstart', function (e) { if (isMainVideo(e.target)) srcChanges++; }, true);
     document.addEventListener('loadstart', function (e) {
         if (!isMainVideo(e.target) || swap.active) return;
         onOutsideBoundary();
@@ -539,7 +556,7 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400, discardDeferMs: 0 };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400, discardDeferMs: 0, warmVolFloor: 0 };
     var bridge = null;                          // at most one live bridge, ever
     // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
     // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
@@ -750,7 +767,27 @@
             var h = st.chunks[0];
             for (var hi = 0; hi < 8 && hi < h.length; hi++) head += (h[hi] < 16 ? '0' : '') + h[hi].toString(16);
         } catch (e) {}
-        emit('bridge', 'coverage-miss', { generation: rec.generation, warm: !rec.live, trackedPos: +t.toFixed(2), ranges: JSON.stringify(ranges), chunksN: st.chunks.length, head: head });
+        // Why the retained history does not cover the playing position (u4: returning
+        // to a stream replayed only a ~10s block AHEAD of the playhead). Everything the
+        // in-app run needs to tell a reset/cap/eviction/reattach apart.
+        var d = {};
+        try {
+            var ytr = [];
+            for (var yi = 0; st.sb && yi < st.sb.buffered.length; yi++) ytr.push([+st.sb.buffered.start(yi).toFixed(2), +st.sb.buffered.end(yi).toFixed(2)]);
+            var boxes = st.chunks.map(function (c) {
+                var t4 = c.length >= 8 ? String.fromCharCode(c[4], c[5], c[6], c[7]) : '';
+                return /^[a-z]{4}$/.test(t4) ? t4 : '.';
+            }).join('');
+            var sib = (mediaSourceBuffers.get(st.ms) || []).map(function (x) { var y = buffers.get(x); return y ? (y.bytes + (y.replayable ? '' : '!') + (y === st ? '*' : '')) : 'v'; });
+            var att = attachedMediaSource(mainVideo());
+            d = {
+                ytRanges: JSON.stringify(ytr), bytes: st.bytes, capped: !!st.capped, tailIncomplete: !!st.tailIncomplete,
+                replayable: !!st.replayable, boxes: boxes.slice(0, 80), lastAppendAgoMs: st.lastAppendTs ? Math.round(performance.now() - st.lastAppendTs) : null,
+                diag: JSON.stringify(st.diag || null), siblings: JSON.stringify(sib), attachedSame: att === st.ms,
+                retainedTotal: retainedTotal, mainSrcChanges: srcChanges, tso: st.sb ? st.sb.timestampOffset : null
+            };
+        } catch (e) { d = { diagErr: String(e) }; }
+        emit('bridge', 'coverage-miss', Object.assign({ generation: rec.generation, warm: !rec.live, trackedPos: +t.toFixed(2), ranges: JSON.stringify(ranges), chunksN: st.chunks.length, head: head }, d));
     }
 
     // The guards both paths share: is there a stream worth continuing, and is it ours
@@ -1139,7 +1176,14 @@
             w.warmListeners.push([window, 'pagehide', onHide, false]);
             bridgeBuild(w, g.st, function (sb) {
                 var p = estimatePos();
-                if (!bridgeCovers(sb, p)) { bridgeCoverageMiss(w, g.st, sb, p); return warmDiscard(w, 'position-not-buffered'); }
+                if (!bridgeCovers(sb, p)) {
+                    bridgeCoverageMiss(w, g.st, sb, p);
+                    warmDiscard(w, 'position-not-buffered');
+                    // Built too early (e.g. ~50ms after a handover, before YT appended the
+                    // playhead's segment): retry while the pointer stays on the toggle,
+                    // once the retention has grown or a different stream is attached.
+                    return warmArmRetry(g.st, g.ms, w.chunksAtBuild, w.intent);
+                }
                 w.state = 'ready'; w.replayReady = true; w.builtTs = performance.now();
                 emit('bridge', 'warm-built', {
                     token: w.token, intent: w.intent, buildMs: Math.round(w.builtTs - w.buildTs),
@@ -1177,6 +1221,11 @@
     ['pause', 'waiting', 'seeking', 'emptied', 'loadstart'].forEach(function (ev) {
         document.addEventListener(ev, function (e) { if (isMainVideo(e.target)) mainRunSince = -1; }, true);
     });
+    // Volume the warm run plays at. 0 by default. warmVolFloor (Debug/probe tunable,
+    // e.g. 1e-4 = -80dB, inaudible) tests whether WebKit idles a volume-0 element's
+    // audio rendering, so that the unmute pays a pipeline re-preroll (u4: ~160ms of
+    // tap silence even with a running unmute at emptied+0).
+    function warmSilentVol() { return bridgeTune.warmVolFloor > 0 ? Math.min(bridgeTune.warmVolFloor, 0.001) : 0; }
     function warmRunOwns(w) { return warm === w && w.state === 'ready' && !!w.runActive; }
     function warmOpLive(w, token, op) { return warmRunOwns(w) && w.token === token && w.runOp === op; }
 
@@ -1209,7 +1258,7 @@
         w.runActive = true; w.runEver = true;
         w.reseeks = 0; w.playOk = false; w.seekPending = false; w.playPending = false;
         w.driftRef = null; w.driftRefTs = 0; w.settledOp = -1; w.runLead = warmLeadS('fresh'); w.runClass = 'fresh';
-        try { w.el.volume = 0; } catch (e) {}
+        try { w.el.volume = warmSilentVol(); } catch (e) {}
         bridgeSeekTimingInstall(w);         // first, so seekedTs is stamped before the run's own seeked handler
         var el = w.el;
         // Warm-only watcher: an unexpected pause marks the run not ready (the tick
@@ -1332,7 +1381,7 @@
         w.driftRef = null; w.driftRefTs = 0;
         warmPauseOwn(w);
         w.playOk = false; w.playPending = false;
-        try { el.volume = 0; } catch (e) {}
+        try { el.volume = warmSilentVol(); } catch (e) {}
         var cls = w.played ? 'replay' : 'fresh';
         var lead = warmLeadS(cls), target = estimatePos() + lead;
         if (!bridgeCovers(w.sb, target)) return warmDiscard(w, 'run-not-covering');
@@ -1359,7 +1408,7 @@
         w.runPitch = m.preservesPitch;
         try { el.playbackRate = 1; } catch (e) {}
         w.runRate = 1;
-        try { el.volume = 0; } catch (e) {}
+        try { el.volume = warmSilentVol(); } catch (e) {}
         w.playPending = true; w.playReqTs = performance.now();
         var ok = function () {
             if (!warmOpLive(w, token, op)) return;
@@ -1407,6 +1456,30 @@
         return { ready: true, driftMs: driftMs };
     }
 
+    // Pointer/focus currently on the toggle (delegated, like the intent listeners).
+    var toggleHover = false;
+    var warmRetryTimer = null;
+    function warmArmRetry(st, ms, chunksAtFail, kind) {
+        if (warmRetryTimer) clearTimeout(warmRetryTimer);
+        var t0 = performance.now(), tries = 0;
+        function tick() {
+            warmRetryTimer = null;
+            if (!flags.bridge || warm || bridge || swap.active || !toggleHover) return;
+            if (performance.now() - t0 > bridgeTune.warmIdleMs) return;
+            var att = attachedMediaSource(mainVideo());
+            var cur = att ? retentionForMediaSource(att) : null;
+            var grown = cur && (cur !== st || att !== ms || cur.chunks.length > chunksAtFail);
+            if (grown) {
+                tries++;
+                emit('bridge', 'warm-retry', { tries: tries, chunks: cur.chunks.length, chunksAtFail: chunksAtFail, sameRetention: cur === st });
+                warmOnIntent(kind || 'retry');
+                return;                    // a failing rebuild re-arms through this path again
+            }
+            warmRetryTimer = setTimeout(tick, 300);
+        }
+        warmRetryTimer = setTimeout(tick, 300);
+    }
+
     function warmArmIdle(w) {
         if (!w || (w.state !== 'building' && w.state !== 'ready')) return;
         if (w.idleTimer) clearTimeout(w.idleTimer);
@@ -1421,15 +1494,16 @@
     ['pointerover', 'pointerenter', 'pointerdown', 'focusin'].forEach(function (ev) {
         document.addEventListener(ev, function (e) {
             try {
-                if (e.target && e.target.closest && e.target.closest(TOGGLE_SEL)) warmOnIntent(ev);
+                if (e.target && e.target.closest && e.target.closest(TOGGLE_SEL)) { toggleHover = true; warmOnIntent(ev); }
             } catch (err) {}
         }, true);
     });
     ['pointerout', 'pointerleave', 'focusout'].forEach(function (ev) {
         document.addEventListener(ev, function (e) {
             try {
-                if (!warm || !inToggle(e.target)) return;
-                if (inToggle(e.relatedTarget)) return;   // moving between the two buttons is not leaving
+                if (!inToggle(e.target) || inToggle(e.relatedTarget)) return;   // moving between the two buttons is not leaving
+                toggleHover = false;
+                if (!warm) return;
                 warmArmIdle(warm);
             } catch (err) {}
         }, true);
