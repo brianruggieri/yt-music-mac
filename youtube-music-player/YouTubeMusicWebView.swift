@@ -542,34 +542,75 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 // RMS trace from the native AudioTap feed (interleaved stereo Float32,
                 // base64, ~60Hz batches). We own __milkFeed: the visualizer UI is never
                 // activated in a probe run, only the native capture (modeOn).
-                var rms = [];
-                var pcm = [];      // {t, d: Float32Array} mono 6kHz batches, ~12s retained
+                //
+                // CAPTURE time, not receipt time (spec R13 addendum). u2 stamped each batch
+                // with performance.now() at receipt: a batch is up to ~85ms of audio
+                // collapsed into one point, and evaluateJavaScript deliveries bunch up behind
+                // WebContent main-thread stalls (FRAME_GAPs of 100-190ms around every swap),
+                // so maxGap 50-413ms was delivery jitter, not missing audio (per-window
+                // point counts matched the ~60Hz cadence). Now the native side passes the
+                // host time of each batch's first/last frame plus its send time; the page
+                // maps host ms onto performance.now() via offset = min(receipt - send)
+                // over all feeds (the tightest delivery seen), and places a point every
+                // 10ms of audio at its own capture time.
+                var rms = [];      // {t: capture ms (page timebase), v: rms, st: stamped}
+                var pcm = [];      // {t, d: Float32Array mono ~6kHz, sr}, ~12s retained
                 var pcmSamples = 0;
-                window.__milkFeed = function (b64) {
+                var clk = { feeds: 0, unstamped: 0, off: null, offChangedAt: 0, lat: [], breaks: [] };
+                // The mapping is trusted once the min-offset has stopped improving (no drop
+                // >2ms over the last 100 feeds); before that rows stay INCONCLUSIVE.
+                function clockOk() { return clk.off !== null && clk.feeds >= 100 && clk.feeds - clk.offChangedAt >= 100; }
+                window.__milkFeed = function (b64, firstMs, lastMs, sendMs, rate) {
                     try {
+                        var now = performance.now();
                         var bin = atob(b64), u8 = new Uint8Array(bin.length);
                         for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-                        var f = new Float32Array(u8.buffer), s = 0;
-                        for (var j = 0; j < f.length; j++) s += f[j] * f[j];
-                        var now = performance.now();
-                        rms.push({ t: Math.round(now), v: Math.sqrt(s / f.length) });
-                        if (rms.length > 12000) rms.shift();
-                        // Mono 6kHz downmix (stereo interleaved 48k -> stride 8 frames)
-                        var frames = f.length >> 1, n = Math.floor(frames / 8);
+                        var f = new Float32Array(u8.buffer);
+                        rate = rate > 0 ? rate : 48000;
+                        var frames = f.length >> 1, t0;
+                        if (firstMs > 0 && sendMs > 0) {
+                            clk.feeds++;
+                            var d0 = now - sendMs;
+                            if (clk.off === null || d0 < clk.off) {
+                                if (clk.off === null || clk.off - d0 > 2) clk.offChangedAt = clk.feeds;
+                                clk.off = d0;
+                            }
+                            t0 = firstMs + clk.off;
+                            clk.lat.push(now - t0); if (clk.lat.length > 4000) clk.lat.shift();
+                            // Capture discontinuity inside the batch (frames contiguous in the
+                            // ring, host times not): a real hole, never silence.
+                            if (lastMs > 0) {
+                                var span = lastMs - firstMs, expect = (frames - 1) / rate * 1000;
+                                if (Math.abs(span - expect) > 5) clk.breaks.push({ t: t0, ms: +(span - expect).toFixed(1) });
+                            }
+                        } else { clk.unstamped++; t0 = now - frames / rate * 1000; }
+                        var W = Math.max(1, Math.round(rate / 100));     // 10ms of frames
+                        // Keep the series in capture order (coverage/silence/onset walk it in
+                        // order); a batch delivered out of order is merged by a sort.
+                        var outOfOrder = rms.length && t0 < rms[rms.length - 1].t;
+                        for (var s0 = 0; s0 < frames; s0 += W) {
+                            var e0 = Math.min(frames, s0 + W), acc = 0;
+                            for (var j = s0 * 2; j < e0 * 2; j++) acc += f[j] * f[j];
+                            rms.push({ t: +(t0 + s0 / rate * 1000).toFixed(1), v: Math.sqrt(acc / ((e0 - s0) * 2)), st: firstMs > 0 });
+                        }
+                        if (outOfOrder) rms.sort(function (a, b) { return a.t - b.t; });
+                        while (rms.length > 30000) rms.shift();
+                        // Mono ~6kHz downmix for the duplication metric.
+                        var stride = Math.max(1, Math.round(rate / 6000)), n = Math.floor(frames / stride);
                         var d = new Float32Array(n);
-                        for (var k = 0; k < n; k++) { var idx = k * 16; d[k] = (f[idx] + f[idx + 1]) * 0.5; }
-                        pcm.push({ t: now, d: d }); pcmSamples += n;
+                        for (var k = 0; k < n; k++) { var idx = k * stride * 2; d[k] = (f[idx] + f[idx + 1]) * 0.5; }
+                        pcm.push({ t: t0, d: d, sr: rate / stride }); pcmSamples += n;
                         while (pcmSamples > 6000 * 12) { pcmSamples -= pcm[0].d.length; pcm.shift(); }
                     } catch (e) {}
                 };
-                // Flatten PCM in [t0,t1] (wall-clock ms) into one array at ~6kHz.
+                // Flatten PCM in [t0,t1] (capture-time ms) into one array at ~6kHz.
                 function pcmWindow(t0, t1) {
                     var out = [];
                     for (var i = 0; i < pcm.length; i++) {
-                        var b = pcm[i], durMs = b.d.length / 6;
+                        var b = pcm[i], perMs = b.sr / 1000, durMs = b.d.length / perMs;
                         if (b.t + durMs < t0 || b.t > t1) continue;
                         for (var k = 0; k < b.d.length; k++) {
-                            var st = b.t + k / 6;
+                            var st = b.t + k / perMs;
                             if (st >= t0 && st <= t1) out.push(b.d[k]);
                         }
                     }
@@ -614,14 +655,25 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 // edges and no hole wider than ~1.5 batches. A dropped stretch of RMS
                 // reads exactly like silence (or like no silence), so an uncovered
                 // window can neither pass nor fail anything.
+                // Coverage is judged on CAPTURE time, and only when the capture->page
+                // mapping is trusted, every point in the window is stamped, and no capture
+                // discontinuity falls inside it. The 25ms rule is unchanged (points are
+                // 10ms apart when the capture is contiguous).
                 function coverage(t0, t1) {
                     var pts = rms.filter(function (p) { return p.t >= t0 && p.t <= t1; });
-                    if (!pts.length) return { valid: false, n: 0, maxGap: null, edge0: null, edge1: null };
+                    if (!pts.length) return { valid: false, n: 0, maxGap: null, edge0: null, edge1: null, why: 'no-points' };
                     var maxGap = 0;
                     for (var i = 1; i < pts.length; i++) maxGap = Math.max(maxGap, pts[i].t - pts[i - 1].t);
-                    var edge0 = pts[0].t - t0, edge1 = t1 - pts[pts.length - 1].t;
-                    return { valid: edge0 <= 25 && edge1 <= 25 && maxGap <= 25, n: pts.length, maxGap: maxGap, edge0: edge0, edge1: edge1 };
+                    var edge0 = +(pts[0].t - t0).toFixed(1), edge1 = +(t1 - pts[pts.length - 1].t).toFixed(1);
+                    var stamped = pts.every(function (p) { return p.st; });
+                    var brk = clk.breaks.some(function (b) { return b.t >= t0 - 100 && b.t <= t1; });
+                    var why = !clockOk() ? 'clock-unmapped' : !stamped ? 'unstamped' : brk ? 'capture-break'
+                        : (edge0 > 25 || edge1 > 25 || maxGap > 25) ? 'gap' : null;
+                    return { valid: !why, n: pts.length, maxGap: +maxGap.toFixed(1), edge0: edge0, edge1: edge1, why: why };
                 }
+                // Probe-internal handle for offline checks of the timing math (debug only).
+                window.__probeDbg = { coverage: coverage, clockOk: clockOk, silentMs: silentMs, rms: rms, clk: clk };
+                function pct(a, q) { if (!a.length) return null; var b = a.slice().sort(function (x, y) { return x - y; }); return +b[Math.min(b.length - 1, Math.floor(q * b.length))].toFixed(1); }
                 // Audible onset after the outgoing release. The tap reads the output
                 // pipeline, so the outgoing tail can still be above threshold for a few
                 // batches after `emptied`: onset is the first loud point after the first
@@ -643,6 +695,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 }
                 function btn(c) { return document.querySelector('.av-toggle button.' + c); }
                 var intentLeadMs = 600;
+                var treatLeadMs = 3000;
                 // Realistic hover path: the pointer reaches the button well before the
                 // press. pointerenter does not bubble; the smoother listens in capture
                 // on document, so dispatching on the button reaches it either way.
@@ -653,9 +706,13 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 }
                 function smootherSince(t0) { return log.filter(function (e) { return e.tag === 'SMOOTHER' && e.t >= t0; }); }
                 function find(evs, mod, ev) { for (var i = 0; i < evs.length; i++) if (evs[i].module === mod && evs[i].event === ev) return evs[i]; return null; }
-                async function toggle(cls, label, intent) {
-                    if (intent) { hover(btn(cls)); await sleep(intentLeadMs); }
+                async function toggle(cls, label, intent, leadMs) {
+                    var tHover = performance.now();
+                    if (intent) { hover(btn(cls)); await sleep(leadMs || intentLeadMs); }
                     var t0 = performance.now();
+                    var pre = smootherSince(tHover).filter(function (e) { return e.t < t0; });
+                    var wReady = null;
+                    for (var pi = 0; pi < pre.length; pi++) if (pre[pi].module === 'bridge' && pre[pi].event === 'warm-ready') wReady = pre[pi];
                     L('CLICK ' + label, { ct: +v().currentTime.toFixed(3), intent: !!intent });
                     post('progress ' + label);
                     btn(cls).click();
@@ -671,7 +728,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     var cov = tRelease ? coverage(w0, w1) : { valid: false, n: 0 };
                     // Neither an onset nor a covered no-dip span: nothing was measured.
                     if (on.onsetTs === null && !on.noDip) cov.valid = false;
-                    var start = find(evs, 'bridge', 'start'), aud = find(evs, 'bridge', 'audible');
+                    var start = find(evs, 'bridge', 'start'), aud = find(evs, 'bridge', 'audible'), adopt = find(evs, 'bridge', 'warm-adopt');
                     var endEv = null;
                     for (var k = 0; k < evs.length; k++) if (evs[k].module === 'bridge' && (evs[k].event === 'end' || evs[k].event === 'abort')) { endEv = evs[k]; break; }
                     L('GAP ' + label, {
@@ -692,13 +749,16 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     var dup = tRel ? dupMetric(tRel) : null;
                     if (dup) L('DUP ' + label, dup);
                     L('ROW ' + label, {
-                        intent: !!intent, warm: start ? start.warm : null,
+                        intent: !!intent, leadMs: intent ? (leadMs || intentLeadMs) : null,
+                        warmRun: !!(window.__smootherFlags && window.__smootherFlags.warmRun), warm: start ? start.warm : null,
+                        running: adopt && 'running' in adopt ? adopt.running : null, notReadyReason: adopt ? adopt.notReadyReason || null : null,
+                        warmReadyMs: wReady ? wReady.sinceBuildMs : null, adoptDriftMs: adopt && 'driftMs' in adopt ? adopt.driftMs : null,
                         clickToReleaseMs: tRelease ? Math.round(tRelease - t0) : null,
                         releaseToStartMs: start ? start.releaseToStartMs : null,
                         emptiedToAudibleMs: aud ? aud.emptiedToAudibleMs : null,
                         onsetMs: cov.valid ? on.onsetMs : null,
                         silentMs: cov.valid ? silentMs(w0, w1) : null,
-                        noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE',
+                        noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE', covWhy: cov.why || null,
                         dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
                         end: endEv ? endEv.event + ':' + endEv.reason : null
                     });
@@ -732,13 +792,30 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     await toggle('video-button', 'ctrl-video', true);
                     window.__smootherFlags.bridge = true;
                     window.__smootherFlags.loudness = true;
-                    L('PHASE treatment', { flags: JSON.stringify(window.__smootherFlags) });
+                    // Treatment = the warm RUN (spec R9'-R15). It is default-off in the
+                    // shipped smoother; the probe turns it on here so it gets measured.
+                    // Long lead first: the run needs build + seek + play + clock settle
+                    // (~0.8-1.1s in headless WebKit) before it is running-ready.
+                    window.__smootherFlags.warmRun = true;
+                    L('PHASE treatment', { flags: JSON.stringify(window.__smootherFlags), leadMs: treatLeadMs });
                     await seekSettle(60);
-                    await toggle('song-button', 'treat-song', true);
-                    await toggle('video-button', 'treat-video', true);
+                    await toggle('song-button', 'treat-song', true, treatLeadMs);
+                    await toggle('video-button', 'treat-video', true, treatLeadMs);
                     await seekSettle(60);
-                    await toggle('song-button', 'treat2-song', true);
-                    await toggle('video-button', 'treat2-video', true);
+                    await toggle('song-button', 'treat2-song', true, treatLeadMs);
+                    await toggle('video-button', 'treat2-video', true, treatLeadMs);
+                    // Realistic short hover with the run on: shows whether it is ready in
+                    // time or falls back (warm-adopt notReadyReason).
+                    L('PHASE treat-short', { leadMs: intentLeadMs });
+                    await seekSettle(60);
+                    await toggle('song-button', 'short-song', true, intentLeadMs);
+                    await toggle('video-button', 'short-video', true, intentLeadMs);
+                    // Revision 2 warm (prime) path, same lead, for the A/B.
+                    window.__smootherFlags.warmRun = false;
+                    L('PHASE prime', { flags: JSON.stringify(window.__smootherFlags) });
+                    await seekSettle(60);
+                    await toggle('song-button', 'prime-song', true, intentLeadMs);
+                    await toggle('video-button', 'prime-video', true, intentLeadMs);
                     // Cold fallback: no intent, so no warm build — the pre-warm path must
                     // still bridge exactly as before.
                     L('PHASE cold', {});
@@ -757,6 +834,14 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     });
                     var nGen = Object.keys(gens).length;
                     L('RAPID', { silentMs: silentMs(t0, t0 + 3000), generations: JSON.stringify(gens), superseded: superseded, pass: nGen >= 2 && superseded });
+                    // R14: measured seek/play latencies (warm seeks set seekLeadS).
+                    var st = log.filter(function (e) { return e.tag === 'SMOOTHER' && e.module === 'bridge' && e.event === 'seek-timing'; });
+                    function col(pred, key) { return st.filter(pred).map(function (e) { return e[key]; }).filter(function (x) { return typeof x === 'number'; }); }
+                    var ws = col(function (e) { return e.phase === 'seek' && /^warm-/.test(e.kind); }, 'seekMs');
+                    var ls = col(function (e) { return e.phase === 'seek' && !/^warm-/.test(e.kind); }, 'seekMs');
+                    var wp = col(function (e) { return e.phase === 'play' && /^warm-/.test(e.kind); }, 'playMs');
+                    L('SEEKTIMING', { warmSeekN: ws.length, warmSeekP50: pct(ws, 0.5), warmSeekP90: pct(ws, 0.9), liveSeekN: ls.length, liveSeekP50: pct(ls, 0.5), warmPlayN: wp.length, warmPlayP50: pct(wp, 0.5) });
+                    L('CLOCK', { ok: clockOk(), feeds: clk.feeds, unstamped: clk.unstamped, offMs: clk.off === null ? null : +clk.off.toFixed(2), offStableFeeds: clk.feeds - clk.offChangedAt, breaks: clk.breaks.length, deliveryLatP50: pct(clk.lat, 0.5), deliveryLatP95: pct(clk.lat, 0.95), deliveryLatMax: pct(clk.lat, 1) });
                     try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOff' }); } catch (e) {}
                     post('RESULT ' + JSON.stringify(log));
                 }
@@ -869,13 +954,18 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     // we feed the worklet ~real-time audio instead of a sliding window that
                     // floods + overflows its ring. Cap protects against a stalled tick; normal
                     // ticks yield ~800 frames (48 kHz / 60). Empty => nothing new, skip.
-                    let pcm = tap.drainNew(maxFrames: 4096)               // interleaved stereo, fresh only
+                    let (pcm, firstMs, lastMs) = tap.drainNewStamped(maxFrames: 4096)   // interleaved stereo, fresh only
                     guard !pcm.isEmpty else { return }
                     let b64 = pcm.withUnsafeBufferPointer { ptr in
                         Data(bytes: ptr.baseAddress!, count: ptr.count * MemoryLayout<Float>.stride)
                             .base64EncodedString()
                     }
-                    webView.evaluateJavaScript("window.__milkFeed && window.__milkFeed('\(b64)')")
+                    // Trailing args are capture timing for the Debug toggle probe: host-time
+                    // ms of the first/last frame, host-time ms at send, sample rate. The
+                    // visualizer's __milkFeed(b64) ignores them.
+                    let sendMs = AudioTap.hostMs(mach_absolute_time())
+                    let timing = String(format: "%.3f,%.3f,%.3f,%.0f", firstMs, lastMs, sendMs, tap.sampleRate)
+                    webView.evaluateJavaScript("window.__milkFeed && window.__milkFeed('\(b64)',\(timing))")
                 }
             }
             return t

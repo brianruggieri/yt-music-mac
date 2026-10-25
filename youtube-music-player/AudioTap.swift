@@ -45,10 +45,37 @@ final class RingBuffer: @unchecked Sendable {
     // samples ever written; readCount tracks total drained. available = writeCount - readCount.
     private var writeCount = 0
     private var readCount = 0
-    func write(_ samples: UnsafeBufferPointer<Float>) {
+    // Capture-time anchors: (writeCount at the first sample of an IOProc buffer, its host
+    // time). Lets a drain say WHEN its first sample was captured, not when JS received it
+    // (the toggle probe's RMS coverage; receipt time bunches up behind main-thread stalls).
+    // Preallocated; the RT writer only stores into them under the existing lock.
+    private static let anchorCap = 256
+    private var anchorIdx = [Int](repeating: 0, count: RingBuffer.anchorCap)
+    private var anchorHost = [UInt64](repeating: 0, count: RingBuffer.anchorCap)
+    private var anchorCount = 0
+    func write(_ samples: UnsafeBufferPointer<Float>, hostTime: UInt64 = 0) {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
+        if hostTime != 0 {
+            let slot = anchorCount % RingBuffer.anchorCap
+            anchorIdx[slot] = writeCount; anchorHost[slot] = hostTime
+            anchorCount += 1
+        }
         for s in samples { buf[writeIdx] = s; writeIdx = (writeIdx + 1) % cap }
         writeCount += samples.count
+    }
+    // Host time of interleaved-stereo sample index `idx`, from the newest anchor at or
+    // before it. 0 when no anchor covers it. Caller holds the lock.
+    private func hostTimeLocked(at idx: Int, framesPerSecond: Double, ticksPerSecond: Double) -> UInt64 {
+        var n = min(anchorCount, RingBuffer.anchorCap), k = anchorCount - 1
+        while n > 0 {
+            let slot = k % RingBuffer.anchorCap
+            if anchorIdx[slot] <= idx {
+                let frames = Double(idx - anchorIdx[slot]) / 2
+                return anchorHost[slot] &+ UInt64(frames / framesPerSecond * ticksPerSecond)
+            }
+            k -= 1; n -= 1
+        }
+        return 0
     }
     func latest(_ n: Int) -> [Float] {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
@@ -63,16 +90,28 @@ final class RingBuffer: @unchecked Sendable {
     // window that floods the worklet. On overflow (writer lapped the reader) the oldest
     // unread samples are dropped.
     func drain(_ maxSamples: Int) -> [Float] {
+        drainStamped(maxSamples, framesPerSecond: 0, ticksPerSecond: 0).samples
+    }
+    /// drain(), plus the capture host times of the first and last drained frames (0 when
+    /// unknown). first..last spanning more than the frame count says the capture itself
+    /// was discontinuous inside this batch.
+    func drainStamped(_ maxSamples: Int, framesPerSecond: Double, ticksPerSecond: Double)
+        -> (samples: [Float], firstHost: UInt64, lastHost: UInt64) {
         os_unfair_lock_lock(lock); defer { os_unfair_lock_unlock(lock) }
         var avail = writeCount - readCount
         if avail > cap { readCount = writeCount - cap; avail = cap }   // dropped oldest unread
         let n = min(avail, maxSamples)
-        if n <= 0 { return [] }
+        if n <= 0 { return ([], 0, 0) }
         var out = [Float](repeating: 0, count: n)
         var idx = readCount % cap
         for i in 0..<n { out[i] = buf[idx]; idx = (idx + 1) % cap }
+        var first: UInt64 = 0, last: UInt64 = 0
+        if framesPerSecond > 0 && ticksPerSecond > 0 {
+            first = hostTimeLocked(at: readCount, framesPerSecond: framesPerSecond, ticksPerSecond: ticksPerSecond)
+            last = hostTimeLocked(at: readCount + n - 2, framesPerSecond: framesPerSecond, ticksPerSecond: ticksPerSecond)
+        }
         readCount += n
-        return out
+        return (out, first, last)
     }
 }
 
@@ -92,6 +131,10 @@ final class AudioTap {
     /// Owned ring. `nonisolated let` of a Sendable type so the off-main IOProc and
     /// the (nonisolated) `latestWindow` reader can touch it without the MainActor.
     nonisolated let ring = RingBuffer(capacity: AudioTap.ringCapacity)
+
+    /// Nominal rate of the aggregate device (frames/s), read after it is created; used
+    /// only to place drained samples on the capture timeline.
+    private(set) var sampleRate: Double = 48_000
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggID = AudioObjectID(kAudioObjectUnknown)
@@ -177,15 +220,27 @@ final class AudioTap {
             throw AudioTapError("AudioHardwareCreateAggregateDevice failed: \(err)")
         }
         aggID = newAggID
+        var rateAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var rate = Float64(0)
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        if AudioObjectGetPropertyData(aggID, &rateAddr, 0, nil, &rateSize, &rate) == noErr, rate > 0 {
+            sampleRate = rate
+        }
 
         // 4. IOProc: downmix whatever layout we get to interleaved stereo Float32,
         //    then write into the ring. Runs on a Core Audio RT thread — capture only
         //    the Sendable `ring`, never `self` (MainActor).
         let ring = self.ring
-        let ioBlock: AudioDeviceIOBlock = { _, inInputData, _, _, _ in
+        let ioBlock: AudioDeviceIOBlock = { _, inInputData, inInputTime, _, _ in
             let abl = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: inInputData))
             guard abl.count > 0 else { return }
+            // Capture host time of this buffer's first frame (0 = not valid).
+            let ts = inInputTime.pointee
+            let host: UInt64 = ts.mFlags.contains(.hostTimeValid) ? ts.mHostTime : 0
 
             if abl.count >= 2 {
                 // Deinterleaved/planar: buffer 0 = L, buffer 1 = R.
@@ -195,7 +250,7 @@ final class AudioTap {
                 let frames = Int(abl[0].mDataByteSize) / MemoryLayout<Float32>.size
                 withUnsafeTemporaryAllocation(of: Float.self, capacity: frames * 2) { tmp in
                     for i in 0..<frames { tmp[2 * i] = lf[i]; tmp[2 * i + 1] = rf[i] }
-                    ring.write(UnsafeBufferPointer(tmp))
+                    ring.write(UnsafeBufferPointer(tmp), hostTime: host)
                 }
                 return
             }
@@ -207,18 +262,18 @@ final class AudioTap {
             let total = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size
             let ch = max(1, Int(buffer.mNumberChannels))
             if ch == 2 {
-                ring.write(UnsafeBufferPointer(start: f, count: total))   // already stereo
+                ring.write(UnsafeBufferPointer(start: f, count: total), hostTime: host)   // already stereo
             } else if ch == 1 {
                 withUnsafeTemporaryAllocation(of: Float.self, capacity: total * 2) { tmp in
                     for i in 0..<total { tmp[2 * i] = f[i]; tmp[2 * i + 1] = f[i] }
-                    ring.write(UnsafeBufferPointer(tmp))
+                    ring.write(UnsafeBufferPointer(tmp), hostTime: host)
                 }
             } else {
                 // N>2 interleaved: take the first two channels as L/R.
                 let frames = total / ch
                 withUnsafeTemporaryAllocation(of: Float.self, capacity: frames * 2) { tmp in
                     for i in 0..<frames { tmp[2 * i] = f[i * ch]; tmp[2 * i + 1] = f[i * ch + 1] }
-                    ring.write(UnsafeBufferPointer(tmp))
+                    ring.write(UnsafeBufferPointer(tmp), hostTime: host)
                 }
             }
         }
@@ -251,6 +306,25 @@ final class AudioTap {
     /// the worklet ring. Returns [] when nothing new has been captured.
     nonisolated func drainNew(maxFrames: Int) -> [Float] {
         ring.drain(maxFrames * 2)
+    }
+
+    /// drainNew plus capture timing: host times (ms, mach_absolute_time base) of the
+    /// first and last drained frames, 0 when unknown. The page maps them onto its own
+    /// performance.now() timebase (Debug toggle probe; the visualizer ignores them).
+    func drainNewStamped(maxFrames: Int) -> (pcm: [Float], firstMs: Double, lastMs: Double) {
+        let r = ring.drainStamped(maxFrames * 2, framesPerSecond: sampleRate, ticksPerSecond: AudioTap.hostTicksPerSecond)
+        return (r.samples, AudioTap.hostMs(r.firstHost), AudioTap.hostMs(r.lastHost))
+    }
+
+    private static let timebase: mach_timebase_info_data_t = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return tb
+    }()
+    static var hostTicksPerSecond: Double { 1e9 * Double(timebase.denom) / Double(timebase.numer) }
+    /// mach_absolute_time ticks -> ms. 0 stays 0 (unknown).
+    static func hostMs(_ ticks: UInt64) -> Double {
+        ticks == 0 ? 0 : Double(ticks) * Double(timebase.numer) / Double(timebase.denom) / 1e6
     }
 
     // MARK: Target discovery
