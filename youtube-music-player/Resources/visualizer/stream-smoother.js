@@ -316,26 +316,110 @@
     // Armed by visualizer.js's ytm-swapfade {phase:'out'}; both modules key off it.
     // generation increments per swap; handoverSeen latches the qualified handover
     // (emptied observed, then playing with ct>0) so async continuations can bail.
-    var swap = { generation: 0, active: false, emptiedSeen: false, handoverSeen: false, outTs: 0, oldId: null };
+    //
+    // `released` is a separate, stricter input than `emptiedSeen`: it opens only when
+    // the element that was playing AT swap-out (outEl) lets go — its own `emptied`, or
+    // it leaving the DOM. Another element's `emptied` (a preload, the incoming element
+    // resetting) says nothing about whether the outgoing audio has stopped, and opening
+    // the bridge latch on it would double the two streams. Loudness keeps `emptiedSeen`:
+    // any resource boundary is a valid pre-audio apply point for it.
+    var swap = {
+        generation: 0, active: false, emptiedSeen: false, handoverSeen: false, outTs: 0, oldId: null,
+        outEl: null, outPos: null, released: false, releaseTs: 0, stopPos: null
+    };
     var stableId = null;         // last videoId observed during steady (non-swap) playback
+    var releasePoll = null;      // 25ms detach check while the outgoing element is still held
 
     function currentVideoId() {
         try { return new URLSearchParams(location.search).get('v'); } catch (e) { return null; }
+    }
+
+    function stopReleasePoll() {
+        if (releasePoll) { clearInterval(releasePoll); releasePoll = null; }
+    }
+
+    // The instant the outgoing element let go, which is where its audio actually went
+    // silent. stopPos comes from the per-swap tracker (frozen by pause/waiting/seeking),
+    // never from outEl.currentTime: `emptied` has already reset that to 0.
+    function markReleased(via) {
+        if (!swap.active || swap.released) return;
+        var now = performance.now(), op = swap.outPos;
+        swap.released = true; swap.releaseTs = now;
+        swap.stopPos = op ? op.lastCt + (op.advancing ? (now - op.wallTs) / 1000 : 0) : null;
+        stopReleasePoll();
+        emit('swap', 'released', {
+            generation: swap.generation, via: via, outToReleaseMs: Math.round(now - swap.outTs),
+            stopPos: swap.stopPos === null ? null : +swap.stopPos.toFixed(3)
+        });
+        onSwapReleased(swap.generation);
+    }
+
+    // YT may drop the outgoing element instead of emptying it; a detached element has
+    // stopped sounding, so that counts as release too.
+    function checkOutDetached() {
+        try {
+            if (swap.active && !swap.released && swap.outEl && !swap.outEl.isConnected) markReleased('detached');
+        } catch (e) {}
     }
 
     document.addEventListener('ytm-swapfade', function (e) {
         if (!e.detail || e.detail.phase !== 'out') return;
         swap.generation++; swap.active = true; swap.emptiedSeen = false; swap.handoverSeen = false;
         swap.outTs = performance.now(); swap.oldId = stableId || currentVideoId();
+        swap.released = false; swap.releaseTs = 0; swap.stopPos = null;
+        swap.outEl = mainVideo();
+        // Seeded from the global tracker when it is watching this element; otherwise
+        // the element's own currentTime, which is still live here (visualizer.js emits
+        // `out` from a capture listener, ahead of YT's own click handling).
+        swap.outPos = null;
+        try {
+            if (swap.outEl) {
+                swap.outPos = pos.el === swap.outEl
+                    ? { lastCt: estimatePos(), wallTs: swap.outTs, advancing: pos.advancing }
+                    : { lastCt: swap.outEl.currentTime, wallTs: swap.outTs, advancing: !swap.outEl.paused };
+            }
+        } catch (err) { swap.outPos = null; }
+        stopReleasePoll();
+        if (swap.outEl) releasePoll = setInterval(function () {
+            if (!swap.active || swap.released) return stopReleasePoll();
+            checkOutDetached();
+        }, 25);
         emit('swap', 'out', { generation: swap.generation, oldId: swap.oldId, pos: estimatePos() });
         onSwapOut(swap.generation);
+    });
+    // Per-swap outgoing tracker: only events from outEl, only until release. The
+    // global `pos` tracker follows whatever the main video is, which during a swap can
+    // already be the incoming element.
+    ['timeupdate', 'playing'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+            var op = swap.outPos;
+            if (!op || !swap.active || swap.released || e.target !== swap.outEl) return;
+            op.lastCt = e.target.currentTime; op.wallTs = performance.now(); op.advancing = !e.target.paused;
+        }, true);
+    });
+    ['pause', 'waiting', 'seeking'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+            var op = swap.outPos;
+            if (!op || !swap.active || swap.released || e.target !== swap.outEl) return;
+            var now = performance.now();
+            if (op.advancing) { op.lastCt += (now - op.wallTs) / 1000; op.wallTs = now; }
+            op.advancing = false;
+        }, true);
+    });
+    ['loadstart', 'loadedmetadata', 'canplay', 'playing', 'timeupdate', 'pause', 'waiting', 'seeking', 'durationchange'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+            if (swap.active && !swap.released && isMainVideo(e.target)) checkOutDetached();
+        }, true);
     });
     document.addEventListener('emptied', function (e) {
         if (!isMainVideo(e.target)) return;
         if (swap.active) {
+            // Release first: stopPos is read at this exact moment, before other work.
+            // No outEl (nothing was playing at out) falls back to "any emptied".
+            if (e.target === swap.outEl || !swap.outEl) markReleased('emptied');
             if (!swap.emptiedSeen) {
                 swap.emptiedSeen = true;
-                onSwapEmptied(swap.generation, e.target);   // pre-audio boundary: loudness applies here, bridge start-latch opens
+                onSwapEmptied(swap.generation, e.target);   // pre-audio boundary: loudness applies here
             }
         } else {
             onOutsideBoundary();                  // resource boundary outside a swap: compensation resets unconditionally
@@ -345,13 +429,41 @@
         if (!isMainVideo(e.target) || swap.active) return;
         onOutsideBoundary();
     }, true);
+
+    // Supersession: a toggle click that does NOT produce a swap-out. visualizer.js only
+    // emits `out` while the main video is playing, so a second click inside the gap
+    // (outgoing already torn down, incoming not yet playing) slips past it — and the
+    // live bridge would keep playing the first generation's audio over the second
+    // swap. Same selector and no-op rule as visualizer.js. The check runs in a LATER
+    // TASK, not a microtask: visualizer's own capture listener (which emits `out`
+    // synchronously) is registered after ours and runs after us in this dispatch, and
+    // a microtask checkpoint can fall between the two listeners.
+    var TOGGLE_SEL = '.av-toggle button.song-button, .av-toggle button.video-button:not(#milkviz-seg-btn)';
+    document.addEventListener('click', function (e) {
+        try {
+            var btn = e.target && e.target.closest && e.target.closest(TOGGLE_SEL);
+            if (!btn || btn.getAttribute('aria-pressed') === 'true') return;
+            var g0 = swap.generation, hadSwap = swap.active || !!bridge;
+            if (!hadSwap) return;
+            setTimeout(function () {
+                try {
+                    if (swap.generation !== g0) return;   // `out` arrived: the normal swap path owns it
+                    swap.generation++; swap.active = false; stopReleasePoll();
+                    onSuperseded(swap.generation);
+                    emit('swap', 'superseded', { generation: swap.generation, prev: g0 });
+                } catch (err) {}
+            }, 0);
+        } catch (err) {}
+    }, true);
     // Qualified handover: after the swap's `emptied`, the new stream is audibly live.
     // `playing` alone is NOT sufficient — YT may start at 0 and seek back afterward, in
     // which case the one `playing` fires at ct===0 and a single-shot latch would leave
     // the bridge doubling with the new stream until its hard timer. `timeupdate` with
     // ct>0 covers that ordering (bridge-review blocker).
+    // Qualified by `released`, not `emptiedSeen`: a stray emptied from another element
+    // must not let an incoming `playing` end the bridge before the outgoing is gone.
     function maybeHandover(e) {
-        if (!swap.active || !swap.emptiedSeen || swap.handoverSeen) return;
+        if (!swap.active || !swap.released || swap.handoverSeen) return;
         if (!isMainVideo(e.target) || e.target.paused || !(e.target.currentTime > 0)) return;
         swap.handoverSeen = true; swap.active = false;
         emit('swap', 'handover', { generation: swap.generation, newId: currentVideoId() });
@@ -372,11 +484,20 @@
     // Implemented by the bridge and loudness modules below; foundation calls them.
     function onSwapOut(generation) {
         if (flags.bridge) bridgeOnSwapOut(generation);
+        else if (warm) warmDiscard(warm, 'flag-off');
         if (flags.loudness) loudnessOnSwapOut(generation);
     }
+    function onSwapReleased(generation) {
+        if (flags.bridge) bridgeOnReleased(generation);
+    }
     function onSwapEmptied(generation, el) {
-        if (flags.bridge) bridgeOnEmptied(generation);
         if (flags.loudness) loudnessOnEmptied(generation, el);
+    }
+    // Cleanup runs whatever the flag says: a bridge or warm build from before a
+    // runtime flag flip must still be torn down.
+    function onSuperseded(generation) {
+        bridgeOnSuperseded();
+        if (flags.loudness) loudnessOnExpired(generation);
     }
     function onHandover(generation, videoEl) {
         if (flags.bridge) bridgeOnHandover(generation);
@@ -387,6 +508,9 @@
         if (flags.loudness) loudnessOnExpired(generation);
     }
     function onOutsideBoundary() {
+        // A new resource outside a swap (track change, ad) means a warm bridge holds
+        // the wrong stream's audio.
+        if (warm) warmDiscard(warm, 'media-boundary');
         if (flags.loudness) loudnessOnOutsideBoundary();
     }
 
@@ -398,8 +522,15 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3 };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true };
     var bridge = null;                          // at most one live bridge, ever
+    // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
+    // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
+    // the dominant residual silence; building it before the click lets the bridge start
+    // the moment the outgoing element lets go. It never plays while warm, and it only
+    // becomes `bridge` through bridgeAdopt.
+    var warm = null;
+    var warmToken = 0;
 
     // Most-recently-appended replayable audio retention for a MediaSource. Shared with
     // the probe surface below so the bridge and the probe can never disagree.
@@ -468,18 +599,55 @@
     function bridgeStop(b, reason) {
         if (!b || b.stopped) return;
         b.stopped = true;
+        // The alignment hold's document listeners belong to the bridge too. Without this
+        // a stop mid-hold (superseded, pagehide, hard-timeout) left seeked/timeupdate
+        // capture listeners on the document until the next media event happened by.
+        if (b.holdCleanup) { try { b.holdCleanup(); } catch (e) {} b.holdCleanup = null; }
         if (b.holdTimer) { clearInterval(b.holdTimer); b.holdTimer = null; }
         bridgeRestoreMain(b);
         var started = b.started;
         bridgeTeardown(b);
-        emit('bridge', started ? 'end' : 'abort', { generation: b.generation, reason: reason });
+        emit('bridge', started ? 'end' : 'abort', { generation: b.generation, reason: reason, warm: !!b.warm });
+    }
+
+    // The only exit before adopt. Idempotent, and it never touches main-element volume:
+    // a warm bridge has never held anything.
+    function warmDiscard(w, reason) {
+        if (!w || w.state === 'discarded' || w.state === 'adopted') return;
+        w.state = 'discarded';
+        if (warm === w) warm = null;
+        warmDropOwn(w);
+        bridgeTeardown(w);
+        emit('bridge', 'warm-discard', { token: w.token, reason: reason, ageMs: Math.round(performance.now() - w.buildTs) });
+    }
+
+    // Warm-only lifetime pieces: the idle/age timers and the pagehide listener. Adopt
+    // drops these and keeps the element/MediaSource/SourceBuffer listeners, which the
+    // live bridge still needs.
+    function warmDropOwn(w) {
+        try { if (w.idleTimer) clearTimeout(w.idleTimer); } catch (e) {}
+        try { if (w.ageTimer) clearTimeout(w.ageTimer); } catch (e) {}
+        w.idleTimer = null; w.ageTimer = null;
+        w.warmListeners.forEach(function (l) {
+            try { l[0].removeEventListener(l[1], l[2], l[3]); } catch (e) {}
+        });
+        w.warmListeners = [];
+    }
+
+    // One record shape for both paths, so the shared build and teardown never branch
+    // on where a record came from. `live` flips at adopt (warm) or creation (cold).
+    function recAlive(rec) {
+        return rec.live ? (bridge === rec && !rec.stopped) : (warm === rec && rec.state === 'building');
+    }
+    function recExit(rec, reason) {
+        if (rec.live) bridgeStop(rec, reason); else warmDiscard(rec, reason);
     }
 
     // Listeners are owned by the bridge instance so teardown can drop every one of
     // them — a leaked capture listener on the main element outlives the swap.
     function bridgeListen(b, target, type, fn, capture) {
         var wrapped = function (e) {
-            try { fn(e); } catch (err) { bridgeStop(b, 'listener-threw'); }
+            try { fn(e); } catch (err) { recExit(b, 'listener-threw'); }
         };
         try {
             target.addEventListener(type, wrapped, !!capture);
@@ -520,34 +688,362 @@
         return false;
     }
 
-    // Two-input latch (replay ready AND the outgoing element has released its resources)
-    // with a handover veto. Called from both inputs; whichever lands second starts us.
-    function bridgeMaybeStart(b) {
-        if (!b || b.stopped || b.started || bridge !== b) return;
-        if (!b.replayReady || !swap.emptiedSeen || swap.handoverSeen) return;
-        if (b.generation !== swap.generation) { bridgeStop(b, 'stale-generation'); return; }
+    function bridgeCoverageMiss(rec, st, sb, t) {
+        var ranges = [];
+        try { for (var ri = 0; ri < sb.buffered.length; ri++) ranges.push([+sb.buffered.start(ri).toFixed(2), +sb.buffered.end(ri).toFixed(2)]); } catch (e) {}
+        var head = '';
         try {
-            b.el.currentTime = b.trackedPos;
+            var h = st.chunks[0];
+            for (var hi = 0; hi < 8 && hi < h.length; hi++) head += (h[hi] < 16 ? '0' : '') + h[hi].toString(16);
+        } catch (e) {}
+        emit('bridge', 'coverage-miss', { generation: rec.generation, warm: !rec.live, trackedPos: +t.toFixed(2), ranges: JSON.stringify(ranges), chunksN: st.chunks.length, head: head });
+    }
+
+    // The guards both paths share: is there a stream worth continuing, and is it ours
+    // to continue? Returns {reason} on decline.
+    function bridgeCheck(v) {
+        if (!v) return { reason: 'no-main-video' };
+        var ms = attachedMediaSource(v);
+        if (!ms) return { reason: 'no-attached-mediasource' };
+        var st = retentionForMediaSource(ms);
+        if (!st) return { reason: 'no-replayable-retention' };
+        if (v.muted) return { reason: 'muted' };
+        var vol = nativeVolumeOf(v);
+        if (!(vol > 0)) return { reason: 'zero-volume' };
+        if (v.paused) return { reason: 'paused' };
+        // paused === false but stalled means there is no audio to continue.
+        if (!pos.advancing) return { reason: 'not-advancing' };
+        if (v.playbackRate !== 1) return { reason: 'playback-rate' };
+        if (document.querySelector('.ad-showing, ytmusic-player[ad-showing]')) return { reason: 'ad-showing' };
+        return { ms: ms, st: st, vol: vol };
+    }
+
+    function bridgeRecord(st, attachedMs) {
+        var el = document.createElement('audio');
+        var msrc = new MediaSource();
+        // Owned BEFORE any hooked call touches them, or the foundation would capture
+        // our own replay into retention and charge it against the byte budget.
+        ownedMedia.add(el); ownedMedia.add(msrc);
+        return {
+            el: el, ms: msrc, sb: null, url: null, mime: st.mime,
+            retentionRef: st, attachedMs: attachedMs,
+            bytes: st.bytes, bytesAtBuild: 0, chunksAtBuild: 0, buildTs: performance.now(), builtTs: 0,
+            live: false, warm: false, generation: 0, posAtOut: 0, outTs: 0, volume: 0,
+            replayReady: false, started: false, playRequested: false, stopped: false,
+            rampTimer: null, hardTimer: null, holdTimer: null, holdCleanup: null, listeners: []
+        };
+    }
+
+    // The one build pipeline, cold and warm: owned <audio> + owned MediaSource, ≤3
+    // appends serialized through updateend, then onReady(sb) for the caller's own
+    // coverage check. Every continuation re-checks recAlive, so a discard or stop
+    // while an append is in flight simply ends the chain.
+    function bridgeBuild(rec, st, onReady) {
+        var el = rec.el, msrc = rec.ms;
+        bridgeListen(rec, el, 'error', function () { recExit(rec, 'element-error'); });
+        bridgeListen(rec, msrc, 'sourceclose', function () { recExit(rec, 'sourceclose'); });
+        bridgeListen(rec, msrc, 'sourceopen', function () {
+            if (!recAlive(rec)) return;
+            // The outgoing teardown may have abort()ed in the gap since swap-out —
+            // a concatenated replay across that boundary feeds discarded bytes.
+            if (!st.replayable) return recExit(rec, 'retention-invalidated');
+            var sb;
+            try { sb = msrc.addSourceBuffer(st.mime); } catch (e) { return recExit(rec, 'addsourcebuffer-failed'); }
+            rec.sb = sb;
+            ownedMedia.add(sb);                 // the addSourceBuffer wrapper already did this; cheap and order-proof
+            bridgeListen(rec, sb, 'error', function () { recExit(rec, 'sourcebuffer-error'); });
+            bridgeListen(rec, el, 'ended', function () { recExit(rec, 'bridge-ended'); });
+
+            rec.chunksAtBuild = st.chunks.length; rec.bytesAtBuild = st.bytes;
+            var parts = bridgeConcat(st.chunks, bridgeTune.maxAppends), idx = 0;
+            rec.bytes = 0; parts.forEach(function (u8) { rec.bytes += u8.byteLength; });
+            function pump() {
+                try { sb.appendBuffer(parts[idx++]); }
+                catch (e) { recExit(rec, e && e.name === 'QuotaExceededError' ? 'quota-exceeded' : 'append-failed'); }
+            }
+            bridgeListen(rec, sb, 'updateend', function () {
+                if (!recAlive(rec)) return;
+                if (idx < parts.length) return pump();
+                onReady(sb);
+            });
+            if (parts.length) pump(); else recExit(rec, 'no-replay-bytes');
+        });
+
+        el.style.display = 'none';
+        try { (document.body || document.documentElement).appendChild(el); } catch (e) {}
+        rec.url = URL.createObjectURL(msrc);
+        el.src = rec.url;
+    }
+
+    // Live-only lifetime: the hard backstop and the guards that make the bridge wrong
+    // to hear. The swap's own pause/emptied/seeking on the main element are NOT
+    // teardown signals — only intent that makes the bridge wrong to hear.
+    function bridgeArmLive(b) {
+        b.hardTimer = setTimeout(function () { bridgeStop(b, 'hard-timeout'); }, bridgeTune.hardMs);
+        bridgeListen(b, document, 'volumechange', function (e) {
+            if (!isMainVideo(e.target)) return;
+            if (b.holding) return;   // alignment hold zeroes the main element itself
+            if (e.target.muted || !(nativeVolumeOf(e.target) > 0)) bridgeStop(b, 'main-muted');
+        }, true);
+        bridgeListen(b, document, 'ratechange', function (e) {
+            if (!isMainVideo(e.target)) return;
+            if (e.target.playbackRate !== 1) bridgeStop(b, 'main-ratechange');
+        }, true);
+        bridgeListen(b, window, 'pagehide', function () { bridgeStop(b, 'pagehide'); });
+    }
+
+    // Emitted once the bridge is really producing audio: the play() promise has
+    // fulfilled (so this is not a rejected start) AND the element's own `playing`
+    // fired. Whichever lands second emits; playingTs is the stamp either way.
+    // A running start was already `playing` (silently) before release; it becomes
+    // audible at the unmute, so the later of the two stamps is the audible moment.
+    function bridgeEmitAudible(b) {
+        if (b.audibleEmitted || !b.playingTs || !b.started) return;
+        b.audibleEmitted = true;
+        var ts = b.running ? Math.max(b.playingTs, b.unmuteTs) : b.playingTs;
+        emit('bridge', 'audible', {
+            generation: b.generation, warm: !!b.warm, running: !!b.running,
+            emptiedToAudibleMs: Math.round(ts - b.releaseTs)
+        });
+    }
+
+    // Running start: once replay is ready but BEFORE release, play the bridge at native
+    // volume 0. Measured (Playwright WebKit): play() is cheap (~0-1ms) while the outgoing
+    // element is still alive, but blocks the main thread 40-200ms when issued inside
+    // the outgoing teardown — i.e. exactly at release, where the latch used to call it.
+    // A pre-roll (play+pause once at build) did NOT remove that cost; only having the
+    // element already running does. Unmuting at release costs ~0ms. Inaudible until
+    // then, so "never audible while the outgoing element is alive" still holds; the
+    // latch now gates the unmute instead of play().
+    function bridgeRunSilent(b) {
+        b.running = true;
+        try {
+            var op = swap.outPos, now = performance.now();
+            var target = op ? op.lastCt + (op.advancing ? (now - op.wallTs) / 1000 : 0) : b.posAtOut;
+            // Led by the median out->release span: a just-started element reports a
+            // frozen currentTime through its output startup (measured: still at the seek
+            // target ~40ms later), so without the lead release always had to re-seek.
+            target += bridgeTune.primeLeadS;
+            if (Math.abs(b.el.currentTime - target) > bridgeTune.primeDriftS) b.el.currentTime = target;
+            b.el.volume = 0;                // owned element: the accessor passes through natively
+            bridgeListen(b, b.el, 'playing', function () {
+                if (b.playingTs) return;
+                b.playingTs = performance.now();
+                bridgeEmitAudible(b);
+            });
+            var p = b.el.play();
+            emit('bridge', 'run-silent', { generation: b.generation, warm: !!b.warm, pos: +target.toFixed(3) });
+            var ok = function () {
+                if (bridge !== b || b.stopped) return;
+                b.runOk = true;
+                if (b.playRequested) { b.started = true; bridgeEmitAudible(b); }
+            };
+            if (p && typeof p.then === 'function') p.then(ok, function () { bridgeStop(b, 'play-rejected'); });
+            else ok();
+        } catch (e) {
+            bridgeStop(b, 'run-failed');
+        }
+    }
+
+    // Two-input latch (replay ready AND the outgoing element has released) with a
+    // handover veto. Called from both inputs; whichever lands second starts us.
+    function bridgeMaybeStart(b) {
+        if (!b || b.stopped || b.started || b.playRequested || bridge !== b) return;
+        if (!b.replayReady || swap.handoverSeen) return;
+        if (b.generation !== swap.generation) { bridgeStop(b, 'stale-generation'); return; }
+        if (!swap.released) {
+            if (bridgeTune.runningStart && !b.running) bridgeRunSilent(b);
+            return;
+        }
+        if (b.running) return bridgeUnmute(b);
+        try {
+            // Start where the outgoing audio actually went silent, not where it was at
+            // the click: the click->release span already played once through the
+            // outgoing element, and replaying it from posAtOut is an audible ~35ms echo.
+            var stopPos = swap.stopPos;
+            if (!(stopPos >= 0)) stopPos = b.posAtOut;
+            b.stopPos = stopPos; b.releaseTs = swap.releaseTs;
+            // A warm bridge was primed at adopt so its seek is already done; re-seeking
+            // a near-identical position would throw that away for nothing.
+            var seeked = false;
+            if (Math.abs(b.el.currentTime - stopPos) > bridgeTune.primeDriftS) { b.el.currentTime = stopPos; seeked = true; }
+            if (!bridgeCovers(b.sb, stopPos)) { bridgeCoverageMiss(b, b.retentionRef, b.sb, stopPos); return bridgeStop(b, 'stop-not-buffered'); }
             var main = mainVideo();
             if (main && 'preservesPitch' in b.el) b.el.preservesPitch = main.preservesPitch;
             b.el.volume = b.volume;         // owned element: the accessor passes through natively
+            bridgeListen(b, b.el, 'playing', function () {
+                if (b.playingTs) return;
+                b.playingTs = performance.now();
+                bridgeEmitAudible(b);
+            });
             b.playRequested = true;         // before play(): a handover during the pending promise must still tear down
             var p = b.el.play();
+            var now = performance.now();
             emit('bridge', 'start', {
-                generation: b.generation, trackedPos: b.trackedPos,
-                latencyMs: Math.round(performance.now() - b.outTs), bytes: b.bytes
+                generation: b.generation, warm: !!b.warm, adoptMs: b.warm ? b.adoptMs : null,
+                trackedPos: +stopPos.toFixed(3), posAtOut: +b.posAtOut.toFixed(3), primed: !seeked,
+                latencyMs: Math.round(now - b.outTs), releaseToStartMs: Math.round(now - b.releaseTs), bytes: b.bytes
             });
             if (p && typeof p.then === 'function') {
                 // `started` flips only when playback truly began — a rejected play()
                 // must read as an ABORT in telemetry (a silent bridge is not a bridge).
-                p.then(function () { b.started = true; },
-                       function () { bridgeStop(b, 'play-rejected'); });
+                p.then(function () {
+                    if (bridge !== b || b.stopped) return;
+                    b.started = true;
+                    bridgeEmitAudible(b);
+                }, function () { bridgeStop(b, 'play-rejected'); });
             } else {
                 b.started = true;
+                bridgeEmitAudible(b);
             }
         } catch (e) {
             bridgeStop(b, 'start-failed');
         }
+    }
+
+    // Release-side half of a running start: align to where the outgoing went silent,
+    // then unmute. No play() here — that is the call that blocks inside the teardown.
+    function bridgeUnmute(b) {
+        try {
+            var stopPos = swap.stopPos;
+            if (!(stopPos >= 0)) stopPos = b.posAtOut;
+            b.stopPos = stopPos; b.releaseTs = swap.releaseTs;
+            var driftMs = Math.round((b.el.currentTime - stopPos) * 1000);
+            var seeked = false;
+            if (Math.abs(driftMs) > bridgeTune.primeDriftS * 1000) { b.el.currentTime = stopPos; seeked = true; }
+            if (!bridgeCovers(b.sb, stopPos)) { bridgeCoverageMiss(b, b.retentionRef, b.sb, stopPos); return bridgeStop(b, 'stop-not-buffered'); }
+            var main = mainVideo();
+            if (main && 'preservesPitch' in b.el) b.el.preservesPitch = main.preservesPitch;
+            b.playRequested = true;
+            b.el.volume = b.volume;
+            var now = performance.now();
+            b.unmuteTs = now;
+            emit('bridge', 'start', {
+                generation: b.generation, warm: !!b.warm, adoptMs: b.warm ? b.adoptMs : null, running: true,
+                trackedPos: +stopPos.toFixed(3), posAtOut: +b.posAtOut.toFixed(3), driftMs: driftMs, reseeked: seeked,
+                latencyMs: Math.round(now - b.outTs), releaseToStartMs: Math.round(now - b.releaseTs), bytes: b.bytes
+            });
+            if (b.runOk) { b.started = true; bridgeEmitAudible(b); }
+        } catch (e) {
+            bridgeStop(b, 'start-failed');
+        }
+    }
+
+    // ---- warm on intent --------------------------------------------------------------
+    // Intent = the pointer onto a toggle button, a press, or keyboard focus. Delegated
+    // capture listeners on document, never cached element refs: YT re-renders the
+    // toggle freely and visualizer.js restyles it.
+    function warmStaleReason(w) {
+        if (w.state !== 'building' && w.state !== 'ready') return 'state';
+        if (performance.now() - w.buildTs > bridgeTune.warmMaxAgeMs) return 'max-age';
+        var ms = attachedMediaSource(mainVideo());
+        if (ms !== w.attachedMs) return 'mediasource-changed';
+        if (retentionForMediaSource(ms) !== w.retentionRef) return 'retention-changed';
+        return null;
+    }
+
+    function warmOnIntent(kind) {
+        if (!flags.bridge) return;
+        var w = warm;
+        if (w) {
+            if (w.idleTimer) { clearTimeout(w.idleTimer); w.idleTimer = null; }
+            var stale = warmStaleReason(w);
+            if (!stale) return;
+            warmDiscard(w, stale);
+        }
+        // Mid-swap the outgoing stream is about to go away: warming it would only
+        // build something the next boundary discards.
+        if (bridge || swap.active) return;
+        var g = bridgeCheck(mainVideo());
+        if (g.reason) return;
+        warmBuild(g, kind);
+    }
+
+    function warmBuild(g, kind) {
+        var w = bridgeRecord(g.st, g.ms);
+        w.token = ++warmToken; w.state = 'building'; w.intent = kind;
+        w.idleTimer = null; w.ageTimer = null; w.warmListeners = [];
+        warm = w;
+        try {
+            // Absolute deadline from build START, so a construction that never finishes
+            // is bounded too.
+            w.ageTimer = setTimeout(function () { warmDiscard(w, 'max-age'); }, bridgeTune.warmMaxAgeMs);
+            var onHide = function () { warmDiscard(w, 'pagehide'); };
+            window.addEventListener('pagehide', onHide);
+            w.warmListeners.push([window, 'pagehide', onHide, false]);
+            bridgeBuild(w, g.st, function (sb) {
+                var p = estimatePos();
+                if (!bridgeCovers(sb, p)) { bridgeCoverageMiss(w, g.st, sb, p); return warmDiscard(w, 'position-not-buffered'); }
+                w.state = 'ready'; w.replayReady = true; w.builtTs = performance.now();
+                emit('bridge', 'warm-built', {
+                    token: w.token, intent: w.intent, buildMs: Math.round(w.builtTs - w.buildTs),
+                    bytes: w.bytes, chunks: w.chunksAtBuild
+                });
+            });
+        } catch (e) { warmDiscard(w, 'build-threw'); }
+    }
+
+    function warmArmIdle(w) {
+        if (!w || (w.state !== 'building' && w.state !== 'ready')) return;
+        if (w.idleTimer) clearTimeout(w.idleTimer);
+        w.idleTimer = setTimeout(function () { warmDiscard(w, 'idle'); }, bridgeTune.warmIdleMs);
+    }
+
+    function inToggle(t) {
+        try { return !!(t && t.closest && t.closest('.av-toggle')); } catch (e) { return false; }
+    }
+    // pointerenter/leave do not bubble but still run the document's CAPTURE phase, so
+    // the same delegated listener sees them.
+    ['pointerover', 'pointerenter', 'pointerdown', 'focusin'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+            try {
+                if (e.target && e.target.closest && e.target.closest(TOGGLE_SEL)) warmOnIntent(ev);
+            } catch (err) {}
+        }, true);
+    });
+    ['pointerout', 'pointerleave', 'focusout'].forEach(function (ev) {
+        document.addEventListener(ev, function (e) {
+            try {
+                if (!warm || !inToggle(e.target)) return;
+                if (inToggle(e.relatedTarget)) return;   // moving between the two buttons is not leaving
+                warmArmIdle(warm);
+            } catch (err) {}
+        }, true);
+    });
+
+    // Synchronous and atomic: from the first line the record belongs to the live
+    // bridge, and its only exit is bridgeStop. Element/MediaSource/SB listeners already
+    // live in w.listeners and route through recExit, so flipping `live` re-points them.
+    function warmAdoptVeto(w, g, posAtOut) {
+        if (w.state !== 'ready') return 'not-ready';
+        if (performance.now() - w.buildTs > bridgeTune.warmMaxAgeMs) return 'max-age';
+        if (w.retentionRef !== g.st) return 'retention-changed';
+        if (w.attachedMs !== g.ms) return 'mediasource-changed';
+        // Appends after the warm build are not in its buffer; fine only while what IS
+        // there still covers the swap position with runway.
+        if (!w.sb || !bridgeCovers(w.sb, posAtOut)) return 'not-covering';
+        return null;
+    }
+
+    function bridgeAdopt(w, generation, g, posAtOut) {
+        warm = null; w.state = 'adopted';
+        warmDropOwn(w);
+        var now = performance.now();
+        w.live = true; w.warm = true;
+        w.generation = generation; w.posAtOut = posAtOut;
+        w.volume = g.vol;                   // frozen now, same as the cold path
+        w.outTs = now; w.adoptMs = Math.round(now - swap.outTs);
+        bridge = w;
+        bridgeArmLive(w);
+        // Prime the seek while paused, so it lands before release (~30-50ms away) and
+        // the start needs no seek at all. Lead = median out->emptied.
+        var primed = posAtOut + bridgeTune.primeLeadS;
+        try { w.el.currentTime = primed; } catch (e) {}
+        emit('bridge', 'warm-adopt', {
+            generation: generation, token: w.token, adoptMs: w.adoptMs,
+            ageMs: Math.round(now - w.builtTs), primedPos: +primed.toFixed(3)
+        });
+        bridgeMaybeStart(w);
     }
 
     function bridgeOnSwapOut(generation) {
@@ -556,110 +1052,67 @@
             // beats two generations of old audio overlapping (rapid double-toggle).
             if (bridge) bridgeStop(bridge, 'superseded');
 
-            var v = mainVideo();
-            if (!v) return bridgeAbort(generation, 'no-main-video');
-            var ms = attachedMediaSource(v);
-            if (!ms) return bridgeAbort(generation, 'no-attached-mediasource');
-            var st = retentionForMediaSource(ms);
-            if (!st) return bridgeAbort(generation, 'no-replayable-retention');
-            if (v.muted) return bridgeAbort(generation, 'muted');
-            var vol = nativeVolumeOf(v);
-            if (!(vol > 0)) return bridgeAbort(generation, 'zero-volume');
-            if (v.paused) return bridgeAbort(generation, 'paused');
-            // paused === false but stalled means there is no audio to continue.
-            if (!pos.advancing) return bridgeAbort(generation, 'not-advancing');
-            if (v.playbackRate !== 1) return bridgeAbort(generation, 'playback-rate');
-            if (document.querySelector('.ad-showing, ytmusic-player[ad-showing]')) return bridgeAbort(generation, 'ad-showing');
-
-            var el = document.createElement('audio');
-            var msrc = new MediaSource();
-            // Owned BEFORE any hooked call touches them, or the foundation would capture
-            // our own replay into retention and charge it against the byte budget.
-            ownedMedia.add(el); ownedMedia.add(msrc);
-
-            var b = bridge = {
-                generation: generation, el: el, ms: msrc, sb: null, url: null,
-                trackedPos: estimatePos(),          // snapshot: extrapolated, never click-time ct
-                volume: vol,                        // frozen at capture; later volumechange is never mirrored
-                bytes: st.bytes, outTs: performance.now(),
-                replayReady: false, started: false, playRequested: false, stopped: false,
-                rampTimer: null, hardTimer: null, listeners: []
-            };
-
-            b.hardTimer = setTimeout(function () { bridgeStop(b, 'hard-timeout'); }, bridgeTune.hardMs);
-
-            // Live guards. The swap's own pause/emptied/seeking on the main element are
-            // NOT teardown signals — only intent that makes the bridge wrong to hear.
-            bridgeListen(b, document, 'volumechange', function (e) {
-                if (!isMainVideo(e.target)) return;
-                if (b.holding) return;   // alignment hold zeroes the main element itself
-                if (e.target.muted || !(nativeVolumeOf(e.target) > 0)) bridgeStop(b, 'main-muted');
-            }, true);
-            bridgeListen(b, document, 'ratechange', function (e) {
-                if (!isMainVideo(e.target)) return;
-                if (e.target.playbackRate !== 1) bridgeStop(b, 'main-ratechange');
-            }, true);
-            bridgeListen(b, window, 'pagehide', function () { bridgeStop(b, 'pagehide'); });
-            bridgeListen(b, el, 'error', function () { bridgeStop(b, 'element-error'); });
-            bridgeListen(b, msrc, 'sourceclose', function () { bridgeStop(b, 'sourceclose'); });
-
-            bridgeListen(b, msrc, 'sourceopen', function () {
-                if (bridge !== b || b.stopped) return;
-                // The outgoing teardown may have abort()ed in the gap since swap-out —
-                // a concatenated replay across that boundary feeds discarded bytes.
-                if (!st.replayable) return bridgeStop(b, 'retention-invalidated');
-                var sb;
-                try { sb = msrc.addSourceBuffer(st.mime); } catch (e) { return bridgeStop(b, 'addsourcebuffer-failed'); }
-                b.sb = sb;
-                ownedMedia.add(sb);                 // the addSourceBuffer wrapper already did this; cheap and order-proof
-                bridgeListen(b, sb, 'error', function () { bridgeStop(b, 'sourcebuffer-error'); });
-                bridgeListen(b, el, 'ended', function () { bridgeStop(b, 'bridge-ended'); });
-
-                var parts = bridgeConcat(st.chunks, bridgeTune.maxAppends), idx = 0;
-                b.bytes = 0; parts.forEach(function (u8) { b.bytes += u8.byteLength; });
-                function pump() {
-                    try { sb.appendBuffer(parts[idx++]); }
-                    catch (e) { bridgeStop(b, e && e.name === 'QuotaExceededError' ? 'quota-exceeded' : 'append-failed'); }
-                }
-                bridgeListen(b, sb, 'updateend', function () {
-                    if (bridge !== b || b.stopped) return;
-                    if (idx < parts.length) return pump();
-                    // Default timestampOffset means the replay keeps the original timeline,
-                    // so the tracked position must land inside it or we'd play the wrong audio.
-                    if (!bridgeCovers(sb, b.trackedPos)) {
-                        var ranges = [];
-                        try { for (var ri = 0; ri < sb.buffered.length; ri++) ranges.push([+sb.buffered.start(ri).toFixed(2), +sb.buffered.end(ri).toFixed(2)]); } catch (e) {}
-                        var head = '';
-                        try {
-                            var h = st.chunks[0];
-                            for (var hi = 0; hi < 8 && hi < h.length; hi++) head += (h[hi] < 16 ? '0' : '') + h[hi].toString(16);
-                        } catch (e) {}
-                        emit('bridge', 'coverage-miss', { generation: b.generation, trackedPos: +b.trackedPos.toFixed(2), ranges: JSON.stringify(ranges), chunksN: st.chunks.length, head: head });
-                        return bridgeStop(b, 'position-not-buffered');
+            var w = warm;
+            var g = bridgeCheck(mainVideo());
+            if (g.reason) {
+                // The swap consumes the warm build either way: it holds the outgoing
+                // stream, which is about to be gone.
+                if (w) warmDiscard(w, 'swap-declined');
+                return bridgeAbort(generation, g.reason);
+            }
+            var posAtOut = estimatePos();          // snapshot: extrapolated, never click-time ct
+            if (w) {
+                var veto = warmAdoptVeto(w, g, posAtOut);
+                if (!veto) {
+                    try { return bridgeAdopt(w, generation, g, posAtOut); }
+                    catch (e) {
+                        // Past the first line of adopt the record is live-owned, so
+                        // bridgeStop is its only exit, whether or not `bridge` was set.
+                        w.live = true; bridge = w;
+                        return bridgeStop(w, 'adopt-threw');
                     }
-                    b.replayReady = true;
-                    bridgeMaybeStart(b);
-                });
-                if (parts.length) pump(); else bridgeStop(b, 'no-replay-bytes');
-            });
+                }
+                warmDiscard(w, veto);
+            }
 
-            el.style.display = 'none';
-            try { (document.body || document.documentElement).appendChild(el); } catch (e) {}
-            b.url = URL.createObjectURL(msrc);
-            el.src = b.url;
+            var b = bridge = bridgeRecord(g.st, g.ms);
+            b.live = true; b.generation = generation; b.posAtOut = posAtOut;
+            b.volume = g.vol;                      // frozen at capture; later volumechange is never mirrored
+            b.outTs = performance.now();
+            bridgeArmLive(b);
+            bridgeBuild(b, g.st, function (sb) {
+                // Default timestampOffset means the replay keeps the original timeline,
+                // so the tracked position must land inside it or we'd play the wrong audio.
+                if (!bridgeCovers(sb, b.posAtOut)) {
+                    bridgeCoverageMiss(b, g.st, sb, b.posAtOut);
+                    return bridgeStop(b, 'position-not-buffered');
+                }
+                b.replayReady = true;
+                bridgeMaybeStart(b);
+            });
         } catch (e) {
+            if (warm) warmDiscard(warm, 'swapout-threw');
             if (bridge) bridgeStop(bridge, 'swapout-threw');
             else bridgeAbort(generation, 'swapout-threw');
         }
     }
 
-    // Second latch input: the outgoing element has released its resources, so anything
-    // we play from here on cannot double with it.
-    function bridgeOnEmptied(generation) {
+    // Second latch input: the outgoing element has released, so anything we play from
+    // here on cannot double with it.
+    function bridgeOnReleased(generation) {
         try {
             var b = bridge;
             if (!b || b.stopped || b.generation !== generation) return;
             bridgeMaybeStart(b);
+        } catch (e) {}
+    }
+
+    // A toggle click that produced no swap-out: the live bridge holds a generation
+    // nobody is listening for any more, and the warm build holds a stream that is gone.
+    function bridgeOnSuperseded() {
+        try {
+            if (bridge) bridgeStop(bridge, 'superseded');
+            if (warm) warmDiscard(warm, 'superseded');
         } catch (e) {}
     }
 
@@ -740,6 +1193,7 @@
                     document.removeEventListener('seeked', tryRelease, true);
                     document.removeEventListener('timeupdate', tryRelease, true);
                 }
+                b.holdCleanup = holdCleanup;        // bridgeStop runs it on every exit
                 var lastLead = bridgeTune.alignLeadS;
                 function doRelease(m, caught) {
                     releaseDone = true;
@@ -1074,7 +1528,8 @@
         },
         bridgeTuning: bridgeTune,
         ownedMedia: ownedMedia,
-        swapState: function () { return { generation: swap.generation, active: swap.active, handoverSeen: swap.handoverSeen }; }
+        swapState: function () { return { generation: swap.generation, active: swap.active, released: swap.released, handoverSeen: swap.handoverSeen }; },
+        warmState: function () { return warm ? { token: warm.token, state: warm.state } : null; }
     };
 
     emit('foundation', 'installed', {});
