@@ -1198,7 +1198,7 @@
             emit('bridge', 'warm-run-invalidate', { token: w.token, reason: 'bridge-paused' });
             if (w.reseeks > bridgeTune.warmMaxReseeks) warmDiscard(w, 'warm-interrupted');
         });
-        warmRunListen(w, el, 'seeked', function () { warmOnSeeked(w); });
+        warmRunListen(w, el, 'seeked', function () { if (w.seekDone) w.seekDone(); });
         // Main-element lifecycle: invalidate on anything that stops or moves its audio,
         // re-arm from its CURRENT state (no waiting for a fresh `playing`).
         ['pause', 'waiting', 'seeking', 'emptied', 'loadstart'].forEach(function (ev) {
@@ -1313,14 +1313,17 @@
         var lead = warmLeadS(cls), target = estimatePos() + lead;
         if (!bridgeCovers(w.sb, target)) return warmDiscard(w, 'run-not-covering');
         w.seekPending = true; w.seekOp = op; w.runWhy = why; w.runLead = lead; w.runClass = cls;
+        // Completion is scoped to THIS seek: the handler captures (token, op), and a
+        // `seeked` while the element is still seeking belongs to an older seek whose
+        // event was already queued when this one began (codex diff review #3).
+        var token = w.token;
+        w.seekDone = function () {
+            if (!warmOpLive(w, token, op) || !w.seekPending || w.seekOp !== op || w.el.seeking) return;
+            w.seekPending = false; w.seekDone = null;
+            warmPlay(w, op);
+        };
         bridgeSeek(w, target, 'warm-' + why);
-        if (!el.seeking) warmOnSeeked(w);
-    }
-
-    function warmOnSeeked(w) {
-        if (!w.seekPending || w.seekOp !== w.runOp || !warmRunOwns(w)) return;
-        w.seekPending = false;
-        warmPlay(w, w.runOp);
+        if (!el.seeking) w.seekDone();
     }
 
     function warmPlay(w, op) {
