@@ -27,6 +27,9 @@
         // seek is left for swap-out. Default OFF until the R12' release gate (Now
         // Playing, media keys, CPU) passes in-app; off == the Revision 2 build.
         if (!('warmRun' in flags)) flags.warmRun = false;
+        // Retention/coverage-miss diagnostics. Off in release; the DEBUG toggle probe
+        // seeds it on so the extra bookkeeping never runs on the latency-sensitive path.
+        if (!('diag' in flags)) flags.diag = false;
     } catch (e) {}
 
     // ---- telemetry ---------------------------------------------------------------
@@ -180,7 +183,7 @@
                 buffers.set(sb, {
                     mime: mime, ms: this, chunks: [], bytes: 0,
                     pending: null, replayable: true, lastAppendTs: 0,
-                    sb: sb, diag: { appends: 0, skipped: 0, changeTypes: 0, abortsIdle: 0, abortsUpdating: 0, removes: 0, lastRemove: null, createdTs: Math.round(performance.now()) }
+                    sb: sb, diag: !flags.diag ? null : { appends: 0, skipped: 0, changeTypes: 0, abortsIdle: 0, abortsUpdating: 0, removes: 0, lastRemove: null, createdTs: Math.round(performance.now()) }
                 });
                 sb.addEventListener('updateend', function () {
                     var st = bufState(sb);
@@ -216,7 +219,8 @@
                 var st = bufState(this);
                 if (st) {
                     retainedTotal -= st.bytes;
-                    var dg = st.diag || {}; dg.changeTypes = (dg.changeTypes || 0) + 1; dg.lastChangeTypeTs = Math.round(performance.now());
+                    var dg = st.diag || (flags.diag ? {} : null);
+                    if (dg) { dg.changeTypes = (dg.changeTypes || 0) + 1; dg.lastChangeTypeTs = Math.round(performance.now()); }
                     buffers.set(this, { mime: mime, ms: st.ms, chunks: [], bytes: 0, pending: null, replayable: true, lastAppendTs: 0, sb: this, diag: dg });
                     emit('retention', 'reset-changetype', { mime: mime, droppedBytes: st.bytes });
                 }
@@ -254,7 +258,7 @@
     if (origRemove) {
         SourceBuffer.prototype.remove = function (a, b) {
             var r = origRemove.apply(this, arguments);
-            try { var st = bufState(this); if (st && st.diag) { st.diag.removes++; st.diag.lastRemove = [+(+a).toFixed(2), b === Infinity ? 'inf' : +(+b).toFixed(2)]; } } catch (e) {}
+            try { if (!flags.diag) return r; var st = bufState(this); if (st && st.diag) { st.diag.removes++; st.diag.lastRemove = [+(+a).toFixed(2), b === Infinity ? 'inf' : +(+b).toFixed(2)]; } } catch (e) {}
             return r;
         };
     }
@@ -760,6 +764,7 @@
     }
 
     function bridgeCoverageMiss(rec, st, sb, t) {
+        if (!flags.diag) { emit('bridge', 'coverage-miss', { generation: rec.generation, warm: !rec.live, trackedPos: +t.toFixed(2) }); return; }
         var ranges = [];
         try { for (var ri = 0; ri < sb.buffered.length; ri++) ranges.push([+sb.buffered.start(ri).toFixed(2), +sb.buffered.end(ri).toFixed(2)]); } catch (e) {}
         var head = '';
@@ -1458,20 +1463,30 @@
 
     // Pointer/focus currently on the toggle (delegated, like the intent listeners).
     var toggleHover = false;
-    var warmRetryTimer = null;
+    // One retry budget per hover: the deadline and try count survive the failing
+    // rebuilds that re-arm through here, and end with the hover or the page.
+    var warmRetryTimer = null, warmRetryDeadline = 0, warmRetryTries = 0;
+    var WARM_RETRY_MAX = 5;
+    function warmRetryCancel() {
+        if (warmRetryTimer) clearTimeout(warmRetryTimer);
+        warmRetryTimer = null; warmRetryDeadline = 0; warmRetryTries = 0;
+    }
+    window.addEventListener('pagehide', function () { toggleHover = false; warmRetryCancel(); });
     function warmArmRetry(st, ms, chunksAtFail, kind) {
         if (warmRetryTimer) clearTimeout(warmRetryTimer);
-        var t0 = performance.now(), tries = 0;
+        warmRetryTimer = null;
+        if (!toggleHover || warmRetryTries >= WARM_RETRY_MAX) return warmRetryCancel();
+        if (!warmRetryDeadline) warmRetryDeadline = performance.now() + bridgeTune.warmIdleMs;
         function tick() {
             warmRetryTimer = null;
-            if (!flags.bridge || warm || bridge || swap.active || !toggleHover) return;
-            if (performance.now() - t0 > bridgeTune.warmIdleMs) return;
+            if (!flags.bridge || warm || bridge || swap.active || !toggleHover) return warmRetryCancel();
+            if (performance.now() > warmRetryDeadline) return warmRetryCancel();
             var att = attachedMediaSource(mainVideo());
             var cur = att ? retentionForMediaSource(att) : null;
             var grown = cur && (cur !== st || att !== ms || cur.chunks.length > chunksAtFail);
             if (grown) {
-                tries++;
-                emit('bridge', 'warm-retry', { tries: tries, chunks: cur.chunks.length, chunksAtFail: chunksAtFail, sameRetention: cur === st });
+                warmRetryTries++;
+                emit('bridge', 'warm-retry', { tries: warmRetryTries, chunks: cur.chunks.length, chunksAtFail: chunksAtFail, sameRetention: cur === st });
                 warmOnIntent(kind || 'retry');
                 return;                    // a failing rebuild re-arms through this path again
             }
@@ -1503,6 +1518,7 @@
             try {
                 if (!inToggle(e.target) || inToggle(e.relatedTarget)) return;   // moving between the two buttons is not leaving
                 toggleHover = false;
+                warmRetryCancel();
                 if (!warm) return;
                 warmArmIdle(warm);
             } catch (err) {}

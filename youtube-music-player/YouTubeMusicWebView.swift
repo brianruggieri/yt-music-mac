@@ -524,7 +524,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
             // scripts share addition order, and the smoother captures its own reference
             // — replacing the global would leave the smoother reading stale defaults).
             config.userContentController.addUserScript(WKUserScript(
-                source: "(function(){var f=window.__smootherFlags;if(f){f.bridge=false;f.loudness=false;}else{window.__smootherFlags={bridge:false,loudness:false};}})();",
+                source: "(function(){var f=window.__smootherFlags;if(f){f.bridge=false;f.loudness=false;f.diag=true;}else{window.__smootherFlags={bridge:false,loudness:false,diag:true};}})();",
                 injectionTime: .atDocumentStart, forMainFrameOnly: true))
             config.userContentController.addUserScript(WKUserScript(source: #"""
             (function () {
