@@ -237,17 +237,22 @@
         var r = origAbort.apply(this, arguments);
         // abort() resets MSE parser state; bytes of an INTERRUPTED append are partially
         // consumed, so a concatenated replay across that boundary feeds the parser data
-        // it discarded — invalidate. But YT also calls abort() routinely during normal
-        // stream setup with the parser idle (measured: every toggle) — an idle abort
-        // discards nothing, and invalidating there would disable bridging for every
-        // stream. Residual risk (segment split across appends + idle abort) surfaces as
-        // a decode error in the bridge's OWN element, which fail-silently tears down.
+        // it discarded — invalidate. An IDLE abort (YT: every toggle, and before it
+        // backfills behind a seek) still runs the reset: a media segment split across
+        // earlier appends is dropped half-parsed. Measured (u8): YT appended 69.89s+,
+        // aborted, re-sent init + 59.91s; a straight concatenated replay let the
+        // truncated segment's mdat swallow the backfill, so the bridge lost the
+        // playhead. Record the boundary; the replay resets its own parser there.
         try {
             var st = bufState(this);
             if (st) {
                 st.pending = null;
                 if (st.diag) { if (wasUpdating) st.diag.abortsUpdating++; else st.diag.abortsIdle++; }
                 if (wasUpdating) { st.replayable = false; emit('retention', 'abort-nonreplayable', {}); }
+                else {
+                    var rs = st.resets || (st.resets = []);
+                    if (st.chunks.length && rs[rs.length - 1] !== st.chunks.length) rs.push(st.chunks.length);
+                }
             }
         } catch (e) {}
         return r;
@@ -732,16 +737,24 @@
 
     // Byte-identical stream, just fewer appends: the per-chunk updateend round trip is
     // pure startup latency and we are racing a ~300ms gap.
-    function bridgeConcat(chunks, maxParts) {
+    // resets: chunk indices where the source ran a parser reset (abort). A part never
+    // spans one; parts.resetBefore[k] says to abort() before appending part k. Each
+    // reset can add one part beyond maxParts.
+    function bridgeConcat(chunks, maxParts, resets) {
         var total = 0, i;
         for (i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
         var target = Math.ceil(total / maxParts), parts = [], group = [], groupBytes = 0;
+        var cut = {}, pendingReset = false;
+        (resets || []).forEach(function (k) { if (k > 0 && k < chunks.length) cut[k] = true; });
+        parts.resetBefore = [];
         function flush() {
             var out = new Uint8Array(groupBytes), off = 0;
             group.forEach(function (c) { out.set(c, off); off += c.byteLength; });
+            parts.resetBefore.push(pendingReset); pendingReset = false;
             parts.push(out); group = []; groupBytes = 0;
         }
         for (i = 0; i < chunks.length; i++) {
+            if (cut[i]) { if (groupBytes > 0) flush(); pendingReset = true; }
             group.push(chunks[i]); groupBytes += chunks[i].byteLength;
             // The last part absorbs the remainder rather than spilling into an extra one.
             if (groupBytes >= target && parts.length < maxParts - 1) flush();
@@ -883,10 +896,10 @@
             bridgeListen(rec, el, 'ended', function () { recExit(rec, 'bridge-ended'); });
 
             rec.chunksAtBuild = st.chunks.length; rec.bytesAtBuild = st.bytes;
-            var parts = bridgeConcat(st.chunks, bridgeTune.maxAppends), idx = 0;
+            var parts = bridgeConcat(st.chunks, bridgeTune.maxAppends, st.resets), idx = 0;
             rec.bytes = 0; parts.forEach(function (u8) { rec.bytes += u8.byteLength; });
             function pump() {
-                try { sb.appendBuffer(parts[idx++]); }
+                try { if (parts.resetBefore[idx]) sb.abort(); sb.appendBuffer(parts[idx++]); }
                 catch (e) { recExit(rec, e && e.name === 'QuotaExceededError' ? 'quota-exceeded' : 'append-failed'); }
             }
             bridgeListen(rec, sb, 'updateend', function () {
