@@ -763,6 +763,36 @@
         return false;
     }
 
+    // Debug-only (coverage-miss): each retained chunk as box@seconds — 'I<ts>' for an
+    // init segment (mdhd timescale), 'M<s>' for a fragment (tfdt start), '.' for a
+    // continuation chunk — so a miss shows which time ranges the replay actually holds.
+    function bridgeFindBox(u8, name, from) {
+        var a = name.charCodeAt(0), b = name.charCodeAt(1), c = name.charCodeAt(2), e = name.charCodeAt(3);
+        for (var i = from || 4; i + 4 <= u8.length; i++) if (u8[i] === a && u8[i + 1] === b && u8[i + 2] === c && u8[i + 3] === e) return i;
+        return -1;
+    }
+    function bridgeChunkTimeline(chunks) {
+        var ts = 0, out = [];
+        chunks.forEach(function (u8) {
+            try {
+                var t4 = u8.length >= 8 ? String.fromCharCode(u8[4], u8[5], u8[6], u8[7]) : '';
+                if (t4 === 'ftyp') {
+                    var m = bridgeFindBox(u8, 'mdhd');
+                    if (m > 0) { var v = u8[m + 4], o = m + 8 + (v === 1 ? 16 : 8); ts = ((u8[o] << 24) >>> 0) + (u8[o + 1] << 16) + (u8[o + 2] << 8) + u8[o + 3]; }
+                    out.push('I' + ts);
+                } else {
+                    var f = bridgeFindBox(u8, 'tfdt');
+                    if (f < 0 || !ts) { out.push('.'); return; }
+                    var fv = u8[f + 4], p = f + 8, dt = 0;
+                    var n = fv === 1 ? 8 : 4;
+                    for (var k = 0; k < n; k++) dt = dt * 256 + u8[p + k];
+                    out.push('M' + (dt / ts).toFixed(2));
+                }
+            } catch (e) { out.push('?'); }
+        });
+        return out.join(' ');
+    }
+
     function bridgeCoverageMiss(rec, st, sb, t) {
         if (!flags.diag) { emit('bridge', 'coverage-miss', { generation: rec.generation, warm: !rec.live, trackedPos: +t.toFixed(2) }); return; }
         var ranges = [];
@@ -778,14 +808,16 @@
         var d = {};
         try {
             var ytr = [];
-            for (var yi = 0; st.sb && yi < st.sb.buffered.length; yi++) ytr.push([+st.sb.buffered.start(yi).toFixed(2), +st.sb.buffered.end(yi).toFixed(2)]);
+            try { for (var yi = 0; st.sb && yi < st.sb.buffered.length; yi++) ytr.push([+st.sb.buffered.start(yi).toFixed(2), +st.sb.buffered.end(yi).toFixed(2)]); }
+            catch (e) { ytr = 'detached'; }
             var boxes = st.chunks.map(function (c) {
                 var t4 = c.length >= 8 ? String.fromCharCode(c[4], c[5], c[6], c[7]) : '';
                 return /^[a-z]{4}$/.test(t4) ? t4 : '.';
             }).join('');
             var sib = (mediaSourceBuffers.get(st.ms) || []).map(function (x) { var y = buffers.get(x); return y ? (y.bytes + (y.replayable ? '' : '!') + (y === st ? '*' : '')) : 'v'; });
             var att = attachedMediaSource(mainVideo());
-            d = {
+            var timeline = bridgeChunkTimeline(st.chunks);
+            d = { timeline: timeline,
                 ytRanges: JSON.stringify(ytr), bytes: st.bytes, capped: !!st.capped, tailIncomplete: !!st.tailIncomplete,
                 replayable: !!st.replayable, boxes: boxes.slice(0, 80), lastAppendAgoMs: st.lastAppendTs ? Math.round(performance.now() - st.lastAppendTs) : null,
                 diag: JSON.stringify(st.diag || null), siblings: JSON.stringify(sib), attachedSame: att === st.ms,
