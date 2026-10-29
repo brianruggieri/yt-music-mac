@@ -565,7 +565,7 @@
     // it never plays while the main element is still alive (two-input latch), and it
     // never survives the incoming stream's first audio (ramped handover).
 
-    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400, discardDeferMs: 0, warmVolFloor: 0 };
+    var bridgeTune = { hardMs: 3500, rampMs: 150, stepMs: 12, maxAppends: 3, posTolerance: 0.1, minRunway: 0.25, alignMinMs: 25, alignMaxMs: 3000, alignSlackS: 0.03, alignLeadS: 0.05, alignSeekMaxMs: 800, alignRampMs: 80, alignReseekSkewS: 0.05, alignMaxReseeks: 3, warmIdleMs: 4000, warmMaxAgeMs: 20000, primeLeadS: 0.04, primeDriftS: 0.02, runningStart: true, runDriftMaxS: 0.06, seekLeadS: 0.15, seekLeadAdapt: true, warmDriftS: 0.06, warmMaxReseeks: 4, warmTickMs: 250, warmSettleMs: 100, warmStableS: 0.015, warmStableMs: 200, warmRequireSettled: true, warmMainSettleMs: 400, discardDeferMs: 1500, warmVolFloor: 0 };
     var bridge = null;                          // at most one live bridge, ever
     // At most one WARM bridge: built on toggle intent (hover/press/focus), paused, not
     // tied to any swap generation. The cold build takes ~150-190ms (measured) and was
@@ -664,7 +664,7 @@
     // token invalidated so no pending warm continuation can act; warm listeners and
     // timers gone; then bridgeTeardown (element listeners, explicit detach, revoke).
     //
-    // deferMs > 0 (bridgeTune.discardDeferMs, default 0 = the R16' contract as written):
+    // deferMs > 0 (bridgeTune.discardDeferMs, default 1500; 0 = the R16' contract as written):
     // everything above happens now EXCEPT the native pause/detach, which runs deferMs
     // later; the element stays silent (volume 0) and inert (all its listeners removed,
     // token/runOp dead). Measured (WebKit mock): pausing + detaching a PLAYING element
