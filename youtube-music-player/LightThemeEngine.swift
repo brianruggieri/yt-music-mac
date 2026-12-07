@@ -547,7 +547,13 @@ enum LightThemeEngine {
         // ones that name a surface and keep alpha for everything else. Getting this
         // backwards is what made carousel bylines and list-row durations flash blank
         // until the runtime rescue caught up (weekly live canary, 2026-09-07).
-        function isFilmToken(p) { return /background|overlay|scrim|ripple|shadow|highlight|hover|press|touch|fill|selected|active/i.test(p); }
+        // A TEXT role wins over a surface word in the same name: YT's secondary-text token is
+        // --ytmusic-overlay-text-secondary ("text ON an overlay"), and "overlay" alone made it
+        // a film — damped to ~8% black, so lazy carousel subtitles flashed invisible until the
+        // rescue caught up (live canary, 2026-12-07). Key on the role suffix, not bare "text":
+        // --yt-live-chat-text-input-field-…-background-… really is a film.
+        function isTextToken(p) { return /-text-(primary|secondary|disabled)\b/i.test(p); }
+        function isFilmToken(p) { return !isTextToken(p) && /background|overlay|scrim|ripple|shadow|highlight|hover|press|touch|fill|selected|active/i.test(p); }
         function isGray(c) { return c && Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b) <= 16; }
         function lumOf(c) { return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255; }
         function isLightGray(c) { return c && c.a !== 0 && isGray(c) && lumOf(c) >= 0.5; }
