@@ -28,8 +28,16 @@ concurrency:
 
 jobs:
   gate:
+    # One leg per colour scheme on its own runner (same reasoning as the canary): each 3-vCPU
+    # macOS runner gets one Playwright worker regardless, so the split halves wall time without
+    # adding per-machine load — load is what produces partial-render screenshot flakes.
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [light, dark]
+    name: gate (${{ matrix.project }})
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: harness
@@ -44,12 +52,12 @@ jobs:
       - name: Install WebKit
         run: npx playwright install webkit
       - name: Run deterministic fixture suite
-        run: npx playwright test
+        run: npx playwright test --project ${{ matrix.project }}
         # No YTM_AUTH (fixtures self-populate logged-out) and no YTM_LIVE (fixture mode).
       - name: Upload report on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.project }}
           path: harness/playwright-report/
           retention-days: 14

@@ -22,8 +22,19 @@ on:
 
 jobs:
   canary:
+    # One leg per colour scheme, each on its own runner. The macOS runner has 3 vCPUs, so
+    # Playwright's default gives each leg ONE worker either way; splitting by project halves
+    # wall time (~20m -> ~10m) WITHOUT raising load on any single machine. Load matters here:
+    # the failure class this canary hunts is a render-vs-engine race, and more workers on one
+    # 3-vCPU box would make it flakier, not faster. fail-fast off so a red light leg still
+    # reports dark (and vice versa).
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [light, dark]
+    name: canary (${{ matrix.project }})
     runs-on: macos-latest
-    timeout-minutes: 50
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: harness
@@ -79,11 +90,11 @@ jobs:
         env:
           YTM_LIVE: '1'
           YTM_AUTH: ${{ steps.auth.outputs.have == '1' && './auth.json' || '' }}
-        run: npx playwright test
+        run: npx playwright test --project ${{ matrix.project }}
       - name: Upload canary report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: canary-report
+          name: canary-report-${{ matrix.project }}
           path: harness/playwright-report/
           retention-days: 30
