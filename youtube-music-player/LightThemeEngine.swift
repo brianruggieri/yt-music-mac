@@ -629,13 +629,32 @@ enum LightThemeEngine {
         function resolveHashed(v, vars) {
             return v.indexOf('var(--t') < 0 ? v : v.replace(HASHED_VAR_RE, (m, n) => vars[n] || m);
         }
+        function stripVars(v) {
+            let out = '', i = 0;
+            while (i < v.length) {
+                const at = v.indexOf('var(', i);
+                if (at < 0) { out += v.slice(i); break; }
+                out += v.slice(i, at);
+                let depth = 0, j = at + 3;
+                for (; j < v.length; j++) {
+                    if (v[j] === '(') depth++;
+                    else if (v[j] === ')' && --depth === 0) break;
+                }
+                i = j + 1;
+            }
+            return out;
+        }
         function declValue(style, prop, vars) {
             const v = style.getPropertyValue(prop).trim();
             if (v || !SHORTHAND_OF[prop]) return resolveHashed(v, vars);
             for (const sh of SHORTHAND_OF[prop]) {
                 const s = style.getPropertyValue(sh).trim();
                 if (!s) continue;
-                const r = resolveHashed(s, vars);
+                // Drop any var() still unresolved (a theme token, often with a literal FALLBACK:
+                // `border:1px solid var(--paper-x, #bdbdbd)`). That colour comes from the token
+                // cascade; lifting the fallback would pin it !important over the token. Literal
+                // parts outside var() (`var(--w) solid #fff`) still recover.
+                const r = stripVars(resolveHashed(s, vars));
                 if (hasGradient(r)) return '';            // a gradient background isn't a flat colour
                 const m = r.match(COLOR_RE);
                 return m ? m[0] : '';
