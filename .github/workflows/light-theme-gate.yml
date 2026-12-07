@@ -51,8 +51,11 @@ jobs:
       - run: npm ci
       - name: Install WebKit
         run: npx playwright install webkit
+      # `npm test` (not bare npx) so the run gets the script's NODE_OPTIONS: fixture mode
+      # re-fetches YT's document via route.fetch, and from Actions IPs YT's response headers
+      # overflow Node's default 16KB cap ("Parse Error: Header overflow", red since 2026-10-29).
       - name: Run deterministic fixture suite
-        run: npx playwright test --project ${{ matrix.project }}
+        run: npm test -- --project ${{ matrix.project }}
         # No YTM_AUTH (fixtures self-populate logged-out) and no YTM_LIVE (fixture mode).
       - name: Upload report on failure
         if: ${{ failure() }}

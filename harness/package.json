@@ -8,7 +8,7 @@
     "setup": "playwright install webkit",
     "auth": "playwright open --browser=webkit --save-storage=auth.json https://music.youtube.com",
     "import-cookies": "node lib/import-cookies.js",
-    "test": "playwright test",
+    "test": "NODE_OPTIONS=--max-http-header-size=65536 playwright test",
     "update": "playwright test --update-snapshots",
     "screenshots": "node fixtures/screenshots.mjs",
     "viz-headline": "node fixtures/viz-headline.mjs",

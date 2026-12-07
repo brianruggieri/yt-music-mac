@@ -90,7 +90,7 @@ jobs:
         env:
           YTM_LIVE: '1'
           YTM_AUTH: ${{ steps.auth.outputs.have == '1' && './auth.json' || '' }}
-        run: npx playwright test --project ${{ matrix.project }}
+        run: npm test -- --project ${{ matrix.project }}
       - name: Upload canary report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
