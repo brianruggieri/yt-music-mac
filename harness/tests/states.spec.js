@@ -30,7 +30,16 @@ async function settle(page, mode) {
   await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, want, { timeout: 20_000 }).catch(() => {});
   // Wait for content to actually populate (a real, viewport-sized scroll area appears),
   // otherwise we'd sweep a half-loaded page and pass vacuously.
-  await page.waitForFunction(() => window.__ytmProbe && window.__ytmProbe.scrollInfo().max > 400, null, { timeout: 20_000 }).catch(() => {});
+  // Short pages (album-detail ~176px, library, self-mix, moods) never pass "max > 400", and
+  // used to burn the full 20s timeout every run — ~70s per project, a quarter of this file.
+  // So also accept a page whose scroll height has held still for 1.5s once 5s have passed:
+  // long pages still wait for real content, short ones stop waiting once they're done growing.
+  await page.waitForFunction(() => {
+    const p = window.__ytmProbe; if (!p) return false;
+    const max = p.scrollInfo().max, now = performance.now(), s = (window.__ytmSettle ||= { max: -1, since: now, t0: now });
+    if (max !== s.max) { s.max = max; s.since = now; }
+    return max > 400 || (now - s.t0 > 5000 && now - s.since > 1500);
+  }, null, { timeout: 20_000, polling: 250 }).catch(() => {});
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.waitForTimeout(3000);
 }
@@ -46,8 +55,10 @@ for (const screen of SCREENS) {
     // Runs in BOTH light and dark. Light audits our theme; dark is a canary — it asserts the
     // engine stays inert (native dark unbroken) and that YT dark stays accessible. Fixtures
     // make dark deterministic, so this is stable rather than the old flaky live sweep.
+    const t = { start: Date.now() };          // per-phase wall time, printed with coverage
     await page.goto(BASE + screen.path, { waitUntil: 'commit' });
     await settle(page, info.project.name);
+    t.settle = Date.now();
 
     const issues = [];          // hard: text-contrast failures (gate)
     const notes = [];           // soft: missing focus rings, off-screen focus (report)
@@ -92,6 +103,7 @@ for (const screen of SCREENS) {
       y = Math.min(info.max, y + Math.round(info.client * 0.85));
     }
     cov.scrollSteps = steps + 1;
+    t.scroll = Date.now();
     await page.evaluate(() => window.__ytmProbe.scrollTo(0));
     await page.waitForTimeout(300);
 
@@ -114,6 +126,7 @@ for (const screen of SCREENS) {
       if (i - lastNew > 16) break;   // no NEW focus target in 16 tabs -> order exhausted
     }
     cov.focused = seenFocus.size;
+    t.focus = Date.now();
 
     // ---- 3) HOVER SWEEP (real pointer; re-enumerate at several scroll depths so we
     //        cover component types throughout the page, not just the first viewport) ----
@@ -139,8 +152,11 @@ for (const screen of SCREENS) {
       await sweepHover();
     }
     await page.evaluate(() => window.__ytmProbe.scrollTo(0));
+    t.hover = Date.now();
+    const sec = (a, b) => ((t[b] - t[a]) / 1000).toFixed(1) + 's';
+    const phases = `settle ${sec('start', 'settle')}, scroll ${sec('settle', 'scroll')}, focus ${sec('scroll', 'focus')}, hover ${sec('focus', 'hover')}`;
 
-    console.log(`\n— states: ${screen.name} — coverage: scroll=${cov.scrollSteps} steps (max ${cov.scrollMax}px), tabs=${cov.tabs} focused=${cov.focused} distinct, hover=${cov.hoverReps} component types, ${cov.interactiveTotal} interactive total | ${issues.length} contrast issue(s), ${[...new Set(notes)].length} note(s)`);
+    console.log(`\n— states: ${screen.name} — coverage: scroll=${cov.scrollSteps} steps (max ${cov.scrollMax}px), tabs=${cov.tabs} focused=${cov.focused} distinct, hover=${cov.hoverReps} component types, ${cov.interactiveTotal} interactive total | ${issues.length} contrast issue(s), ${[...new Set(notes)].length} note(s) | ${phases}`);
     if (issues.length || notes.length) {
       if (issues.length) console.log('  CONTRAST:\n    ' + issues.join('\n    '));
       if (notes.length) console.log('  NOTES:\n    ' + [...new Set(notes)].join('\n    '));
