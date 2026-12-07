@@ -52,6 +52,10 @@ const NO_STATE_SWEEP = new Set(['search-empty']);
 for (const screen of SCREENS) {
   if (NO_STATE_SWEEP.has(screen.name)) continue;
   test(`states: ${screen.name}`, async ({ page }, info) => {
+    // Live dark sweeps only YT's OWN dark theme (the engine is inert in dark), so on the canary
+    // it can't tell us anything about our code — and it was the slowest file there (~5m). The
+    // fixture gate still runs dark, which is where "engine stays inert" is actually asserted.
+    test.skip(!!process.env.YTM_LIVE && info.project.name === 'dark', 'live dark state sweep dropped: audits YT, not us');
     // Runs in BOTH light and dark. Light audits our theme; dark is a canary — it asserts the
     // engine stays inert (native dark unbroken) and that YT dark stays accessible. Fixtures
     // make dark deterministic, so this is stable rather than the old flaky live sweep.
