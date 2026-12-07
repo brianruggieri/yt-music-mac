@@ -46,6 +46,13 @@ async function settle(page, mode) {
   // its focus rules as `html[data-ytm-mode="light"] [tabindex]:focus-visible` (specificity
   // 0,3,1) and appends its sheet LAST in <html>, so a plain reset loses on specificity AND
   // source order. Repeat the html attribute to reach (0,4,1) and win outright.
+  await hideFocusRings(page);
+}
+
+// A style tag lives in ONE document: openers that navigate (the player states go to /watch)
+// drop it, so it's re-applied after open() too — otherwise whatever the opener left focused
+// (e.g. the previous-track button) is photographed with its ring, nondeterministically.
+async function hideFocusRings(page) {
   await page.addStyleTag({
     content: 'html[data-ytm-mode][data-ytm-mode][data-ytm-mode] *:focus-visible,' +
              'html[data-ytm-mode][data-ytm-mode][data-ytm-mode] *:focus { outline: none !important; }',
@@ -109,6 +116,7 @@ for (const ix of INTERACTIONS) {
       console.log(`\n⏭ modal:${ix.name} could not open → ${e.message.split('\n')[0]}`);
       test.skip(true, `could not open ${ix.name}: ${e.message}`);
     }
+    await hideFocusRings(page);
     await page.waitForTimeout(1200); // let the engine theme the freshly-opened surface
 
     if (!process.env.YTM_LIVE) {
