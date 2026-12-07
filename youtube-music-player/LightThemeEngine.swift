@@ -594,9 +594,63 @@ enum LightThemeEngine {
         //   2. component-scoped token redefinitions (sel{--yt-endpoint-color:#fff}) -> invert per selector
         //   3. direct literal text color (sel{color:#fff})        -> invert per selector
         // (2) and (3) only fire for light-grey literals, so colored text/brand is never touched.
+        //
+        // Hashed-variable bundles: YT A/B-serves a CSS build that compiles colour LITERALS into
+        // hashed root variables — `:root{--t7f4f…:rgba(255,255,255,.1)}` plus
+        // `button.x{background:var(--t7f4f…)}`. Two things then hide the literal from (3):
+        // the value is a var(), and CSSOM reports every longhand of a var()-bearing shorthand
+        // as "" (pending substitution). On that bundle ~85% of selector fixes silently vanished
+        // (the sort pill, menus), at random per page load. So resolve hashed vars back to their
+        // literals, and read a blank longhand's colour from its shorthand — then the SAME
+        // per-property rules below apply, exactly as on the literal bundle. Hashed vars hold
+        // literals only; token-valued ones (var(--yt…)) already cascade via (1).
+        const HASHED_VAR_RE = /var\(\s*(--t[0-9a-f]{6,})\s*(?:,[^()]*)?\)/g;
+        const COLOR_RE = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/;
+        const SHORTHAND_OF = {
+            'background-color': ['background'],
+            'border-top-color': ['border-top', 'border-color', 'border'],
+            'border-right-color': ['border-right', 'border-color', 'border'],
+            'border-bottom-color': ['border-bottom', 'border-color', 'border'],
+            'border-left-color': ['border-left', 'border-color', 'border'],
+            'outline-color': ['outline']
+        };
+        function collectHashedVars(sheets) {
+            const vars = {};
+            for (const rules of sheets) for (const rule of rules) {
+                if (rule.selectorText !== ':root' || !rule.style) continue;
+                for (const prop of rule.style) {
+                    if (prop.indexOf('--t') !== 0) continue;
+                    const v = rule.style.getPropertyValue(prop).trim();
+                    if (v && v !== 'initial' && v.indexOf('var(') < 0) vars[prop] = v;
+                }
+            }
+            return vars;
+        }
+        function resolveHashed(v, vars) {
+            return v.indexOf('var(--t') < 0 ? v : v.replace(HASHED_VAR_RE, (m, n) => vars[n] || m);
+        }
+        function declValue(style, prop, vars) {
+            const v = style.getPropertyValue(prop).trim();
+            if (v || !SHORTHAND_OF[prop]) return resolveHashed(v, vars);
+            for (const sh of SHORTHAND_OF[prop]) {
+                const s = style.getPropertyValue(sh).trim();
+                if (!s) continue;
+                const r = resolveHashed(s, vars);
+                if (hasGradient(r)) return '';            // a gradient background isn't a flat colour
+                const m = r.match(COLOR_RE);
+                return m ? m[0] : '';
+            }
+            return '';
+        }
         function scan() {
             const tokens = {};
             const selFixes = {};   // scoped selector -> ["prop: inverted", ...]
+            const sheets = [];
+            for (const sheet of document.styleSheets) {
+                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                try { if (sheet.cssRules) sheets.push(sheet.cssRules); } catch (e) { /* cross-origin */ }
+            }
+            const hashed = collectHashedVars(sheets);
             for (const sheet of document.styleSheets) {
                 // Never scan our OWN output sheet. Its rules are already scoped +
                 // inverted; re-scanning re-scopes them (a new html[...] prefix → a new
@@ -614,14 +668,14 @@ enum LightThemeEngine {
                         // Whole YouTube token universe: --ytmusic-*, --yt-endpoint-*,
                         // --yt-sys-color-*, --yt-spec-*. Links etc. live in --yt-*.
                         if (!isThemeToken(prop) || prop in tokens) continue;
-                        const val = rule.style.getPropertyValue(prop).trim();
+                        const val = resolveHashed(rule.style.getPropertyValue(prop).trim(), hashed);
                         // Concrete colors AND gradient-valued tokens (overlay/immersive gradients).
                         if (toRGB(val) || (hasGradient(val) && hasColor(val))) tokens[prop] = val;
                     }
                     if (!rule.selectorText) continue;
                     const decls = [];
                     for (const prop of rule.style) {
-                        const v = rule.style.getPropertyValue(prop).trim();
+                        const v = declValue(rule.style, prop, hashed);
                         if (!v) continue;
                         const c = toRGB(v);
                         if (prop === 'background-image') {
