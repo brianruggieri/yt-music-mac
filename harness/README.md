@@ -99,6 +99,25 @@ npm run update                 # accept new/changed screenshots as baselines
 npm run report                 # open the HTML report (screenshots + diffs + logs)
 ```
 
+### CSS arms (`YTM_CSS_ARM`)
+
+YouTube A/B-serves its stylesheet in two arms: **literal** (plain colours) and
+**hashed** (`var(--t<hex>)` variables the engine has to resolve). Fixture mode serves a
+vendored copy of the page shell and CSS for one arm, so captures stay identical across
+runs. See [`fixtures/yt-static/README.md`](fixtures/yt-static/README.md) for what is
+vendored, why the shell is pinned, and how to refresh it.
+
+```bash
+npm test                         # literal arm (default; what the pre-push hook runs)
+YTM_CSS_ARM=hashed npm test      # hashed arm, gated against the SAME baselines
+```
+
+Both arms share one baseline set. If an arm diverges, suspect the engine before forking
+the snapshots. Fixture runs still fetch YouTube's JS, fonts and the route's document (only
+`INITIAL_ENDPOINT` is taken from it), so they need network. Long runs on a laptop should
+be wrapped in `caffeinate -ims` so macOS maintenance sleep can't stall them into 90s
+timeouts.
+
 First run creates baselines (no diff to compare against yet). Commit the baselines in
 `snapshots/` so future runs catch regressions — including any future YT redesign that
 breaks our theme.
@@ -115,7 +134,13 @@ Then every `git push` that touches `LightThemeEngine.swift`, `YouTubeMusicWebVie
 or `harness/**` runs `npm test` first and blocks the push on failure (skip a single push with
 `git push --no-verify`). The GitHub workflow (`light-theme-gate.yml`) is kept only as a
 post-merge backstop on `main` + a manual `workflow_dispatch`. The live canary
-(`light-theme-canary.yml`) still runs weekly against real YouTube.
+(`light-theme-canary.yml`) still runs weekly against real YouTube. It also runs a CSS-arm
+census (`fixtures/yt-static/census.mjs`) that warns when YouTube serves a CSS build we
+haven't vendored, and it tags every live test with the `yt-css-arm` it loaded.
+
+The hook gates the **literal** arm only, to keep pushes fast. Run
+`YTM_CSS_ARM=hashed npm test` before pushing engine changes that touch variable
+resolution.
 
 ## What it gates
 

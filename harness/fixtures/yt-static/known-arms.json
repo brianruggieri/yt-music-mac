@@ -1,0 +1,10 @@
+{
+  "_comment": "Known YT Music CSS builds. A build is identified by its colour arm (experiment id in serializedExperimentIds) plus a structural signature of the stylesheet, NOT by rs= (that changes on every YT deploy). census.mjs warns when a live load serves a build not listed here, or when one arm reaches 100% of samples. rs/am/share are informational, from the capture date.",
+  "captured": "2026-12-07",
+  "builds": [
+    { "arm": "literal", "expId": "52410357", "hashedVars": false, "buttonPx": 36, "vendored": "ytmusic-literal.css", "am": "AAAAAAAATAAC", "rs": "ADGLRXJ8UVMytOmu7bzfsBR1vWqdDn-t2A", "share": "21/40" },
+    { "arm": "literal", "expId": "52410357", "hashedVars": false, "buttonPx": 40, "vendored": null, "am": "AAAAAAAATAACAAg", "rs": "ADGLRXIuIZ34bvNH-tVJLC_vvw_CbaJ46A", "share": "2/40" },
+    { "arm": "hashed", "expId": "52410356", "hashedVars": true, "buttonPx": 36, "vendored": "ytmusic-hashed.css", "am": "AAAAAAAADAAE", "rs": "ADGLRXJFVXy8vVYNzzJfkntUjeSl-bfzLQ", "share": "14/40" },
+    { "arm": "hashed", "expId": "52410356", "hashedVars": true, "buttonPx": 40, "vendored": null, "am": "AAAAAAAADAAEAAg", "rs": "ADGLRXKG2jyXrcBnceb8Oza1C9d36LMBLA", "share": "3/40" }
+  ]
+}

@@ -3,7 +3,7 @@ import { loadEngineScript } from '../lib/engine.js';
 import { auditContrast } from '../lib/audit.js';
 import { BASE, SCREENS, INTERACTIONS } from '../screens.js';
 import { PLAYER_STATES } from '../lib/player-mock.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -12,6 +12,7 @@ const ENGINE = loadEngineScript();
 // per-project via `colorScheme`, so the engine applies light in the light project
 // and stays inert (native dark) in the dark project.
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   // Deterministic fake fixtures by default (frozen content → stable screenshots, no PII,
   // reliable modal triggers). Set YTM_LIVE=1 to run against real music.youtube.com (the
   // old canary mode — catches YT redesigns, but rotates content and can flaky-skip modals).

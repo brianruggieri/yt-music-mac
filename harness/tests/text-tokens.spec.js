@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -15,6 +15,7 @@ const ENGINE = loadEngineScript();
 const TEXT_TOKENS = ['--ytmusic-overlay-text-secondary', '--yt-sys-color-baseline--overlay-text-secondary'];
 
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   if (!process.env.YTM_LIVE) await installFixture(context);
   await page.addInitScript({ content: ENGINE });
 });

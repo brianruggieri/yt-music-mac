@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -14,6 +14,7 @@ const ENGINE = loadEngineScript();
 // one off it) into the real, fixture-served YT Music page with the engine running, then
 // assert the engine repaints exactly the on-canvas one white.
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   if (!process.env.YTM_LIVE) await installFixture(context);
   await page.addInitScript({ content: ENGINE });
 });
@@ -22,6 +23,10 @@ test('visualizer canvas: overlay icon whitened over media, untouched elsewhere',
   test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
   await page.goto('https://music.youtube.com/', { waitUntil: 'commit' });
   await page.waitForFunction(() => document.documentElement.getAttribute('data-ytm-mode') === 'light', null, { timeout: 20_000 });
+  // The engine commits the mode at document START, before <body> exists; the shell's blocking
+  // JS (fetched cold per browser context) can hold body parsing for seconds. Wait for the DOM
+  // instead of trusting the fixed settle below to cover it.
+  await page.waitForLoadState('domcontentloaded');
   await page.waitForTimeout(3000);
 
   await page.evaluate(() => {

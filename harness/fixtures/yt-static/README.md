@@ -1,0 +1,101 @@
+# Vendored YouTube Music statics
+
+Fixture mode (`../fixture.mjs`) freezes YouTube's *content* (fake youtubei responses).
+Until these files existed it still booted from YouTube's **live** HTML shell and
+**live** stylesheets, and both vary from load to load. That made the light-theme
+screenshot gate nondeterministic. Fixture mode now serves the files in this folder
+instead.
+
+| File | What it is | Replaces |
+|---|---|---|
+| `shell-literal.html` | SPA document, literal CSS arm, scrubbed | every main-frame SPA document (`/`, `/explore`, `/watch`, `/channel/…`, …) |
+| `shell-hashed.html` | SPA document, hashed CSS arm, scrubbed | same |
+| `ytmusic-literal.css` | Main CSS bundle linked by `shell-literal.html` | `music.youtube.com/s/_/ytmusicweb/_/ss/…` (any `rs=`/`am=`) |
+| `ytmusic-hashed.css` | Main CSS bundle linked by `shell-hashed.html` | same |
+| `www-player.css` | Player stylesheet | `music.youtube.com/s/player/<hash>/www-player.css` |
+
+The JS bundles stay live. They are immutable, and the shell names them by a fixed
+`rs=` URL with a one-year cache lifetime. Fonts and the Google Fonts CSS also stay
+live.
+
+**Captured 2026-12-07** (logged out, Safari UA, cold cookieless loads) with
+`refresh.mjs`:
+
+- literal: `…/ss/k=ytmusicweb.yt_music_web.PG6ctKKxuNw.L.W1.O/am=AAAAAAAATAAC/d=0/rs=ADGLRXJ8UVMytOmu7bzfsBR1vWqdDn-t2A`, JS `rs=ADGLRXIaL8VX_pZdi7yFhxK3xyDg_Eqe0A`
+- hashed: `…/ss/k=ytmusicweb.yt_music_web.PG6ctKKxuNw.L.W1.O/am=AAAAAAAADAAE/d=0/rs=ADGLRXJFVXy8vVYNzzJfkntUjeSl-bfzLQ`, JS `rs=ADGLRXIUVlhLsjwLFUOd60ZXV3OG68VTPw`
+- player: `/s/player/4478f82b/www-player.css`. The `65ba00d2`, `eee434ad` and `11d0f1cd` hashes served byte-identical files that day.
+
+### What the shells are scrubbed of
+
+`refresh.mjs` blanks the request's IP address (`remoteHost`), the visitor identifiers
+(`VISITOR_DATA`, `visitorData`, `DATASYNC_ID`) and `XSRF_TOKEN`. It also drops the
+server-rendered initial data, which is YouTube's logged-out home and guide; fixture
+mode discards it anyway. The script refuses to write a shell that still contains an
+IPv4 or IPv6 address. The shells are logged-out captures, so they hold no account
+data.
+
+## Why the shell had to be pinned too
+
+YouTube chooses each of these per visitor, and each changes the render:
+
+1. **CSS arm.** The HTML's `serializedExperimentIds` carries `52410357` for
+   **literal** (plain colour literals) or `52410356` for **hashed**
+   (`:root{--t<hex>:…}` + `var(--t<hex>)`). The split was about 50/50 over 60 cold
+   loads, and the arm also switches the JS bundle.
+2. **CSS module mask** (`am=`). An extra `…AAg` bit (about 12% of loads, in both arms,
+   and no single experiment ID tracks it) changes medium buttons from 36px to 40px.
+   The vendored CSS is the 36px build.
+3. **Layout experiments.** With the CSS already vendored, about 1 in 5 loads still
+   rendered a different layout: no document scrollbar (content 12px wider), greyed
+   headings, and an artist header with a `MORE` link. Every one of those loads carried
+   experiments `52231202`, `52298201` and `52391037`. These are JS and HTML flags, not
+   CSS, so only a pinned shell removes them. This was the source of the "2–4px layout
+   flakes" and of the large home/explore/artist-detail diffs.
+
+With the shell pinned, the arm, the experiment flags and the JS bundle URL are all
+fixed, and repeat loads render identically.
+
+## Selecting the arm
+
+```bash
+YTM_CSS_ARM=literal npm test     # default (also what the pre-push hook runs)
+YTM_CSS_ARM=hashed  npm test
+```
+
+Both arms are gated against **one** baseline set. The engine resolves the hashed
+variables, so the themed render should be identical. If an arm needs its own baseline,
+treat that as an engine bug before forking the snapshots.
+
+## Census (live canary)
+
+`node fixtures/yt-static/census.mjs [samples]` makes cold loads of music.youtube.com
+and prints the arm shares, the builds and the player hashes. In Actions it raises a
+`::warning` for:
+
+- a build signature not in `known-arms.json`
+- a load in neither arm
+- one arm reaching 100% of loads, which suggests the experiment ended
+
+`known-arms.json` keys builds on arm plus structural signature (hashed variables
+yes/no, button px), not on `rs=`, because `rs=` changes with every deploy. The weekly
+canary runs the census as its own job. Every live test also gets a `yt-css-arm`
+annotation in the report.
+
+## Refreshing
+
+Refresh when the census flags a new build, when an arm ends, or when the gate starts
+failing because YouTube's live JS no longer matches the vendored shell. That shows up
+as unstyled or missing elements, or a shell whose JS URL 404s.
+
+1. Run `node fixtures/yt-static/refresh.mjs` for both arms, or add `literal`/`hashed`
+   for one. For each arm it waits for a cold load that is in that arm, links that arm's
+   `am=` from `known-arms.json`, and carries none of the layout experiments in
+   `AVOID_EXPERIMENTS`. Then it scrubs and writes the shell and downloads the CSS.
+2. If YouTube has moved the base `am=`, update `known-arms.json` first. Use the census
+   output to find the new value.
+3. Update the capture date and URLs above.
+4. Run the gate on both arms. Eyeball any expected-vs-actual diffs, and re-baseline
+   only from fixture content, never from a live or personal capture.
+
+If YouTube ends the CSS experiment, delete the dead arm's shell and CSS, its
+`CSS_ARMS` entry and its row in `known-arms.json`.

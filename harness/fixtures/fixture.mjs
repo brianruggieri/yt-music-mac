@@ -51,7 +51,48 @@ const EMPTY_QUERY = 'zzqxwvkjhgp0987xyz';
 // just this one endpoint instead; see installFixture's `page` param below.
 const ATTESTED_ENDPOINT = '/youtubei/v1/playlist/get_add_to_playlist';
 
+// YouTube's live page is not a fixed input: per visitor it A/B-serves its main CSS bundle in
+// two "arms" (picked by one experiment pair in the HTML's serializedExperimentIds), flips CSS
+// modules via the `am=` mask (36px vs 40px buttons), and toggles ~300 other experiments, some
+// of which change layout (no document scrollbar, different artist header). So fixture mode
+// serves a VENDORED copy of the document shell and its stylesheets (yt-static/, see README):
+//   literal (52410357): plain colour literals in every rule
+//   hashed  (52410356): `:root{--t<hex>:<colour>}` + `background:var(--t<hex>)`
+// The shell fixes the arm, the experiment flags and the JS bundle URL; the stylesheet routes
+// fix the CSS. Only the JS (immutable, fetched by the shell's fixed URL) and fonts stay live.
+export const CSS_ARMS = {
+  literal: { expId: '52410357', css: 'ytmusic-literal.css', shell: 'shell-literal.html' },
+  hashed: { expId: '52410356', css: 'ytmusic-hashed.css', shell: 'shell-hashed.html' },
+};
+export function cssArm() {
+  const arm = process.env.YTM_CSS_ARM || 'literal';
+  if (!CSS_ARMS[arm]) throw new Error(`YTM_CSS_ARM=${arm}: expected one of ${Object.keys(CSS_ARMS).join(', ')}`);
+  return arm;
+}
+// The page's arm, read from its HTML: 'literal' | 'hashed' | 'unknown'. Shared with the live
+// canary annotation, the census and the refresh script.
+export function armOfHtml(html) {
+  const ids = (html.match(/serializedExperimentIds\\?"\s*:\s*\\?"([0-9,]*)/) || [])[1]?.split(',') || [];
+  for (const [name, a] of Object.entries(CSS_ARMS)) if (ids.includes(a.expId)) return name;
+  return 'unknown';
+}
+const CSS_HEADERS = { 'content-type': 'text/css; charset=UTF-8' };
+const INITIAL_ENDPOINT = /"INITIAL_ENDPOINT":"(?:[^"\\]|\\.)*"/;
+const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8' };
+const ytStatic = (f) => fs.readFileSync(new URL(`./yt-static/${f}`, import.meta.url));
+
 export async function installFixture(context, page) {
+  const arm = cssArm();
+  const MAIN_CSS = ytStatic(CSS_ARMS[arm].css);
+  const PLAYER_CSS = ytStatic('www-player.css');
+  const SHELL = ytStatic(CSS_ARMS[arm].shell).toString('utf8');
+  // Match loosely (rs=/am=/br= vary per deploy and per experiment) — ANY main bundle or
+  // player stylesheet the page asks for gets the vendored copy for the selected arm.
+  await context.route(/music\.youtube\.com\/s\/_\/ytmusicweb\/_\/ss\//, (r) =>
+    r.fulfill({ status: 200, headers: CSS_HEADERS, body: MAIN_CSS }));
+  await context.route(/music\.youtube\.com\/s\/player\/[^/]+\/www-player\.css/, (r) =>
+    r.fulfill({ status: 200, headers: CSS_HEADERS, body: PLAYER_CSS }));
+
   // youtubei API -> fake fixtures (unknown endpoints pass through: att/get, log_event, ...)
   await context.route(/youtubei\/v1\//, async (route) => {
     const ep = new URL(route.request().url()).pathname.replace(/^\/youtubei\/v1\//, '');
@@ -89,22 +130,29 @@ export async function installFixture(context, page) {
   // (the transform drops streamingData, but YT's player may still probe googlevideo).
   await context.route(/googlevideo\.com/, (r) => r.abort());
 
-  // SSR neutralizer: home/explore/moods/guide ship inline in
-  // ytcfg.set({YTMUSIC_INITIAL_DATA: initialData}) on cold load (no XHR to intercept).
-  // Empty that array in the document so the SPA has no embedded data and re-fetches every
-  // surface via the browse/guide XHR — which the youtubei route above serves as fake.
-  // Deterministic, and no fragile in-page hydration hooking. Scoped to the SPA document
-  // routes (never youtubei), and only rewrites the main-frame document.
+  // Document: the vendored shell for the selected arm (never the live one). SSR neutralizer:
+  // home/explore/moods/guide ship inline in ytcfg.set({YTMUSIC_INITIAL_DATA: initialData}) on
+  // cold load (no XHR to intercept). The vendored shell has that data stripped, and the
+  // replace below empties the array regardless, so the SPA re-fetches every surface via the
+  // browse/guide XHR — which the youtubei route above serves as fake. Scoped to the SPA
+  // document routes (never youtubei), and only answers main-frame documents.
   await context.route(/music\.youtube\.com\/(explore|library|moods_and_genres|search|settings|podcasts|watch|browse\/|playlist\?|channel\/|$|\?)/, async (route) => {
     if (route.request().resourceType() !== 'document') return route.fallback();
-    const resp = await route.fetch();
-    const html = (await resp.text())
+    // One shell serves every SPA route. The only route-specific field the SPA boots from is
+    // ytcfg INITIAL_ENDPOINT (browse/watch/search endpoint for the URL), which YT derives
+    // server-side from the path. So the live document is still fetched, but ONLY that field
+    // is lifted from it into the vendored shell — no live experiment, arm or CSS leaks in.
+    const live = await route.fetch().then((r) => r.text()).catch(() => '');
+    const endpoint = live.match(INITIAL_ENDPOINT);
+    if (!endpoint) console.error(`fixture: no INITIAL_ENDPOINT in live ${route.request().url()} — page boots as home`);
+    const html = SHELL
+      .replace(INITIAL_ENDPOINT, (m) => (endpoint ? endpoint[0] : m))
       .replace("'YTMUSIC_INITIAL_DATA': initialData", "'YTMUSIC_INITIAL_DATA': []")
       // Fake the logged-in flag so the chrome renders the avatar/account UI even with NO real
       // session (CI runs auth-free). Everything behind it — account_menu, guide, the avatar
       // image — is already served fake by the routes above, so the identity is Alex Rivera.
       .replace('"LOGGED_IN":false', '"LOGGED_IN":true');
-    return route.fulfill({ response: resp, body: html });
+    return route.fulfill({ status: 200, headers: HTML_HEADERS, body: html });
   });
 
   // Fetch-level fallback for the attested endpoint (see ATTESTED_ENDPOINT comment above):
@@ -123,4 +171,21 @@ export async function installFixture(context, page) {
       };
     }, [ATTESTED_ENDPOINT, body]);
   }
+}
+
+// Tag the running test with the CSS arm its page loaded (`yt-css-arm` annotation in the HTML
+// report), so a red live canary names its arm. Fixture runs record the vendored arm they pin.
+export function annotateArm(page, info) {
+  if (!process.env.YTM_LIVE) {
+    info.annotations.push({ type: 'yt-css-arm', description: `${cssArm()} (vendored)` });
+    return;
+  }
+  let tagged = false;
+  page.on('response', async (r) => {
+    if (tagged || r.request().resourceType() !== 'document' || r.frame() !== page.mainFrame()
+      || !/^https:\/\/music\.youtube\.com\//.test(r.url())) return;
+    tagged = true;
+    const arm = await r.text().then(armOfHtml).catch(() => 'unknown');
+    info.annotations.push({ type: 'yt-css-arm', description: `${arm} (live)` });
+  });
 }

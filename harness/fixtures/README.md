@@ -19,8 +19,12 @@ consistent invented user — **Alex Rivera**.
      `data/*.json` (browse keyed by gunzipped `browseId`).
    - album art → 1×1 black SVG (kept a real `<img>` box so play-button/overlay
      detection still fires "over media"); avatar → `fake-avatar.svg`.
-   - the SPA document → `YTMUSIC_INITIAL_DATA` emptied, so cold-loaded home/explore/
-     moods/guide re-fetch via XHR and get the fake fixtures too (no in-page hooking).
+   - the SPA document → a **vendored, scrubbed shell** (`yt-static/shell-<arm>.html`)
+     with `YTMUSIC_INITIAL_DATA` emptied, so cold-loaded home/explore/moods/guide re-fetch
+     via XHR and get the fake fixtures too (no in-page hooking). Only the route's
+     `INITIAL_ENDPOINT` is taken from the live document.
+   - YT's main + player stylesheets → the vendored copies in `yt-static/`, for the arm
+     chosen by `YTM_CSS_ARM` (`literal` default, or `hashed`). See `yt-static/README.md`.
 
 ## Rebuild after re-capturing
 
