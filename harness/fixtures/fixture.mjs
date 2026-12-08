@@ -83,8 +83,12 @@ const ytStatic = (f) => fs.readFileSync(new URL(`./yt-static/${f}`, import.meta.
 
 export async function installFixture(context, page) {
   const arm = cssArm();
-  const MAIN_CSS = ytStatic(CSS_ARMS[arm].css);
-  const PLAYER_CSS = ytStatic('www-player.css');
+  // WebKit decodes a route-fulfilled stylesheet as Latin-1 whatever charset the header names,
+  // and YT's own @charset rules sit mid-file where they don't count. A UTF-8 BOM is the one
+  // signal it honours, so the bundles' `content:"•"` separators don't render as "â€¢".
+  const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+  const MAIN_CSS = Buffer.concat([UTF8_BOM, ytStatic(CSS_ARMS[arm].css)]);
+  const PLAYER_CSS = Buffer.concat([UTF8_BOM, ytStatic('www-player.css')]);
   const SHELL = ytStatic(CSS_ARMS[arm].shell).toString('utf8');
   // Match loosely (rs=/am=/br= vary per deploy and per experiment) — ANY main bundle or
   // player stylesheet the page asks for gets the vendored copy for the selected arm.
