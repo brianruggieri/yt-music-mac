@@ -175,7 +175,13 @@ export async function installFixture(context, page) {
   await context.route(/youtubei\/v1\//, async (route) => {
     const ep = new URL(route.request().url()).pathname.replace(/^\/youtubei\/v1\//, '');
     let file = null;
-    if (ep === 'browse') file = browseFile(readBrowseId(route.request())) || 'browse-home';
+    if (ep === 'browse') {
+      // A browseId with no fixture is refused (recorded -> assertFixtureRoute fails), never
+      // answered with Home. No browseId at all (continuations) keeps the old Home fallback.
+      const id = readBrowseId(route.request());
+      file = id ? browseFile(id) : 'browse-home';
+      if (!file) return refuse(route, `no browse fixture for browseId ${id}`);
+    }
     else if (ep === 'search') file = (readBody(route.request())?.query === EMPTY_QUERY) ? 'search-empty' : 'search';
     else if (ep === 'music/get_search_suggestions') file = 'search-suggestions';
     else if (ep === 'next') file = 'next';
@@ -220,6 +226,8 @@ export async function installFixture(context, page) {
     if (req.resourceType() !== 'document' || req.frame().parentFrame() !== null) return route.fallback();
     const endpoint = endpointForUrl(req.url());
     if (!endpoint) return refuse(route, 'no INITIAL_ENDPOINT mapping for this URL shape (add it to endpointForUrl)');
+    const browseId = endpoint.browseEndpoint?.browseId;
+    if (browseId && !browseFile(browseId)) return refuse(route, `no browse fixture for ${browseId} (the page would render Home data)`);
     const html = SHELL
       .replace(INITIAL_ENDPOINT, () => `"INITIAL_ENDPOINT":${JSON.stringify(JSON.stringify(endpoint))}`)
       .replace("'YTMUSIC_INITIAL_DATA': initialData", "'YTMUSIC_INITIAL_DATA': []")

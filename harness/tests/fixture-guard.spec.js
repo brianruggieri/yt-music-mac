@@ -67,6 +67,12 @@ test.describe('browser', () => {
     await expect(assertFixtureRoute(page)).rejects.toThrow(/no INITIAL_ENDPOINT mapping/);
   });
 
+  test('a route with no browse fixture (/history) FAILS instead of serving Home', async ({ context, page }) => {
+    await installFixture(context);
+    await boot(context, page, '/history');
+    await expect(assertFixtureRoute(page)).rejects.toThrow(/no browse fixture for FEmusic_history/);
+  });
+
   test('a silent Home substitution FAILS the guard', async ({ context, page }) => {
     await installFixture(context);
     // Reproduce the old failure: /explore answered with the vendored shell untouched, i.e. its
