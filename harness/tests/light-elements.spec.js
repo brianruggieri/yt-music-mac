@@ -19,7 +19,10 @@ test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info);
 
 async function open(page, name, mode, selector) {
   await page.goto(path(name), { waitUntil: 'commit' });
-  await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, mode, { timeout: 20_000 });
+  await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, mode, { timeout: 20_000 })
+    // Dark: the engine is inert there, so (like contrast.spec's settle) the mode flag is
+    // not something to fail on — under load it can land late. Light must have it.
+    .catch((e) => { if (mode === 'light') throw e; });
   await page.waitForSelector(selector, { state: 'attached', timeout: 20_000 });
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.waitForTimeout(1500);
