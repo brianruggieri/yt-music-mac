@@ -170,13 +170,21 @@ async function injectTwins(page, css, classes) {
   return (cls, prop) => page.evaluate(([k, p]) => getComputedStyle(document.querySelector('.' + k))[p], [cls, prop]);
 }
 const BOX = 'width:40px;height:20px';
+// A real, inverted gradient: 'none' (the engine or YT dropped the image) or a gradient still
+// carrying its dark stops must not count, or two equal 'none's would pass the twin check.
+const invertedGradient = (v) => {
+  const stops = v.match(/rgba?\(\s*\d+,\s*\d+,\s*\d+/g) || [];
+  return v.includes('gradient(') && stops.length > 0
+    && stops.every((st) => Math.min(...st.match(/\d+/g).map(Number)) >= 128);
+};
 
 test('hashed gradient with a hashed trailing fill matches its literal twin', async ({ page }, info) => {
   test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
   const css = await injectTwins(page, ':root{--t00000000000003a1:#111111}'
     + ` .ytm-g3a-hashed{background:linear-gradient(#111,#333),var(--t00000000000003a1);${BOX}}`
     + ` .ytm-g3a-literal{background:linear-gradient(#111,#333),#111111;${BOX}}`, ['ytm-g3a-hashed', 'ytm-g3a-literal']);
-  await expect.poll(() => css('ytm-g3a-literal', 'backgroundImage'), { timeout: 10_000 }).not.toContain('rgb(17, 17, 17)');
+  await expect.poll(async () => invertedGradient(await css('ytm-g3a-literal', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3a-hashed', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
   await expect.poll(() => css('ytm-g3a-hashed', 'backgroundImage'), { timeout: 10_000 }).toBe(await css('ytm-g3a-literal', 'backgroundImage'));
   expect(await css('ytm-g3a-hashed', 'backgroundColor')).toBe(await css('ytm-g3a-literal', 'backgroundColor'));
 });
@@ -186,7 +194,8 @@ test('hashed gradient colour stops match their literal twin (the live shape)', a
   const css = await injectTwins(page, ':root{--t00000000000003b1:#111111;--t00000000000003b2:#333333;--t00000000000003b3:#222222}'
     + ` .ytm-g3b-hashed{background:linear-gradient(90deg,var(--t00000000000003b1) 0,var(--t00000000000003b2) 20%,var(--t00000000000003b3) 100%);${BOX}}`
     + ` .ytm-g3b-literal{background:linear-gradient(90deg,#111111 0,#333333 20%,#222222 100%);${BOX}}`, ['ytm-g3b-hashed', 'ytm-g3b-literal']);
-  await expect.poll(() => css('ytm-g3b-literal', 'backgroundImage'), { timeout: 10_000 }).not.toContain('rgb(17, 17, 17)');
+  await expect.poll(async () => invertedGradient(await css('ytm-g3b-literal', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3b-hashed', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
   await expect.poll(() => css('ytm-g3b-hashed', 'backgroundImage'), { timeout: 10_000 }).toBe(await css('ytm-g3b-literal', 'backgroundImage'));
 });
 
