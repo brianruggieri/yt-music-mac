@@ -568,6 +568,11 @@ enum LightThemeEngine {
         // AFTER the role names the surface behind that text (…-text-secondary-background), so
         // that one is a film again; state words after it (…-text-secondary-hover) stay text.
         const FILM_WORD_RE = /background|overlay|scrim|ripple|shadow|highlight|hover|press|touch|fill|selected|active/i;
+        // Local tokens whose stylesheet value is only a fallback for a per-element INLINE value
+        // (see the scanner's theme-token branch). Their inversion is emitted without !important
+        // (marked with the SOFT prefix) so the inline value still wins.
+        const INLINE_TOKEN_RE = /stripe-color$/;
+        const SOFT = '~soft~';
         function isTextToken(p) {
             const m = p.match(/-text-(primary|secondary|disabled)(.*)$/i);
             return !!m && !/background|overlay|scrim|ripple|shadow|highlight|fill/i.test(m[2]);
@@ -816,8 +821,16 @@ enum LightThemeEngine {
                             // --yt-sys-color-...-background: #282828 on its own host). Flip
                             // ALL of them, light OR dark — lightness inversion preserves hue,
                             // so this lights popup surfaces and their text without touching brand.
-                            if (c) decls.push(prop + ': ' + invert(v, !isFilmToken(prop)));
-                            else if (hasGradient(v) && hasColor(v)) decls.push(prop + ': ' + invertColorsInString(v));
+                            // SOFT (no !important) for per-instance tokens YT overrides INLINE on each
+                            // element: the mood/genre tile stripe colour is set as an inline
+                            // `--ytmusic-navigation-button-left-stripe-color`, and the stylesheet
+                            // only holds the #212121 fallback. An !important inversion of that
+                            // fallback beat every tile's inline colour and erased all the stripes;
+                            // a normal-priority one (scoped, so it still out-specifies YT's rule)
+                            // lights only the fallback and lets the inline colours through.
+                            const soft = INLINE_TOKEN_RE.test(prop) ? SOFT : '';
+                            if (c) decls.push(soft + prop + ': ' + invert(v, !isFilmToken(prop)));
+                            else if (hasGradient(v) && hasColor(v)) decls.push(soft + prop + ': ' + invertColorsInString(v));
                         } else if (prop === 'color') {
                             // Direct text colour: only flip washed-out light-grey literals.
                             // keepAlpha: YT's secondary text is translucent white; preserve
@@ -905,7 +918,7 @@ enum LightThemeEngine {
 
             // 3. per-selector light-grey literals (direct color + local --yt* tokens)
             for (const sel in found.selFixes) {
-                css += sel + ' { ' + found.selFixes[sel].map(d => d + ' !important').join('; ') + '; }\n';
+                css += sel + ' { ' + found.selFixes[sel].map(d => d.indexOf(SOFT) === 0 ? d.slice(SOFT.length) : d + ' !important').join('; ') + '; }\n';
             }
 
             if (!styleEl) {
