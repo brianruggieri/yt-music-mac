@@ -24,7 +24,9 @@ async function open(page, name, mode, selector) {
     // not something to fail on — under load it can land late. Light must have it.
     .catch((e) => { if (mode === 'light') throw e; });
   await page.waitForSelector(selector, { state: 'attached', timeout: 20_000 });
-  await page.waitForLoadState('networkidle').catch(() => {});
+  // Bounded: Playwright's default navigation timeout is 0, so an unbounded networkidle wait
+  // could hold until the 90s test timeout under load.
+  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
   await page.waitForTimeout(1500);
 }
 
