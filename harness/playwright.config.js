@@ -26,9 +26,10 @@ export default defineConfig({
   use: {
     ...devices['Desktop Safari'],          // WebKit
     viewport: { width: 1280, height: 800 },
-    // A logged-in session (see `npm run auth`) unlocks Home/Library personalization.
-    // Without it, Explore/Search still render and are worth testing.
-    storageState: process.env.YTM_AUTH || undefined,
+    // A logged-in session (see `npm run auth`) unlocks Home/Library personalization in LIVE
+    // runs. Fixture runs never load it: they fake the logged-in UI themselves, and real
+    // session cookies would only trip the fixture guard's visitor-cookie check.
+    storageState: (process.env.YTM_LIVE && process.env.YTM_AUTH) || undefined,
     // Stabilize screenshots: stop YT's animations/transitions.
     launchOptions: {},
   },

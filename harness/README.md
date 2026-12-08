@@ -47,12 +47,14 @@ the session you already have in your normal browser:
    ```bash
    npm run import-cookies cookies.json     # writes auth.json (prints "logged-in signal: true")
    export YTM_AUTH=./auth.json
-   npm test
+   YTM_LIVE=1 npm test
    ```
 
-`auth.json` and `cookies.json` are gitignored — never commit them.
+`auth.json` and `cookies.json` are gitignored — never commit them. `YTM_AUTH` only applies
+to live runs (`YTM_LIVE=1`); fixture runs ignore it, because they render a fake logged-in
+user (Alex Rivera) and must not hold real session cookies.
 
-Without any auth, Explore/Search/Moods still render and are audited; the modal tests skip.
+In live runs without auth, Explore/Search/Moods still render and are audited; the modal tests skip. (Fixture runs need no auth, and a modal whose opener fails there is a test failure.)
 
 ### Using a throwaway account for the CI canary
 
@@ -136,8 +138,10 @@ or `harness/**` runs `npm test` first and blocks the push on failure (skip a sin
 `git push --no-verify`). The GitHub workflow (`light-theme-gate.yml`) is kept only as a
 post-merge backstop on `main` + a manual `workflow_dispatch`. The live canary
 (`light-theme-canary.yml`) still runs weekly against real YouTube. It also runs a CSS-arm
-census (`fixtures/yt-static/census.mjs`) that warns when YouTube serves a CSS build we
-haven't vendored, and it tags every live test with the `yt-css-arm` it loaded.
+census (`fixtures/yt-static/census.mjs`) that warns when YouTube serves a CSS build
+**signature** not in `known-arms.json` (arm, hashed variables, medium-button height) and
+notes a new `am=` module mask. A new `rs=` alone (every deploy) is not reported. It also tags
+every live test with the `yt-css-arm` it loaded.
 
 The hook runs plain `npm test`, so it gates the **literal** arm only, to keep pushes fast.
 `light-theme-gate.yml` runs both: its matrix is `css_arm` [literal, hashed] × `project`
