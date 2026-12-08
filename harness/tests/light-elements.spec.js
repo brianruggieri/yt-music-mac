@@ -68,3 +68,26 @@ test('the stripe fallback is lightened without overriding inline colours', async
   const [r, g, b] = fallback.match(/\d+/g).map(Number);
   expect(Math.min(r, g, b), `fallback ${fallback} should be light`).toBeGreaterThan(160);
 });
+
+// YT's two-panel top-result card (Dec 2026): in dark the hero panel lifts on white .1 and the
+// track list on white .05 (::before layers). Inverted literally they stacked on the engine's
+// card fill into a heavy grey slab on the light page. Light keeps the hierarchy, at light
+// strength; dark keeps YT's own values.
+for (const screen of ['search', 'self-mix']) {
+  test(`${screen}: card-shelf panels stay a light-surface tint`, async ({ page }, info) => {
+    const mode = info.project.name;
+    await open(page, screen, mode, 'ytmusic-card-shelf-renderer .card-content-container');
+    const [hero, list] = await page.evaluate(() => ['card-content-container', 'undercards-container']
+      .map((c) => getComputedStyle(document.querySelector('ytmusic-card-shelf-renderer .' + c), '::before').backgroundColor));
+    const rgba = (s) => { const n = s.match(/[\d.]+/g).map(Number); return { rgb: n.slice(0, 3), a: n.length > 3 ? n[3] : 1 }; };
+    const h = rgba(hero), l = rgba(list);
+    if (mode === 'light') {
+      expect(h.rgb, 'hero panel tint is black-based').toEqual([0, 0, 0]);
+      expect(h.a, `hero panel ${hero} too heavy`).toBeLessThanOrEqual(0.05);
+      expect(l.a, `track-list panel ${list} too heavy`).toBeLessThanOrEqual(0.05);
+      expect(h.a, 'hero panel a step deeper than the list (YT hierarchy)').toBeGreaterThan(l.a);
+    } else {
+      expect(hero).toBe('rgba(255, 255, 255, 0.1)');
+    }
+  });
+}
