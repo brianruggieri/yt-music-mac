@@ -71,13 +71,57 @@ export function cssArm() {
 }
 // The page's arm, read from its HTML: 'literal' | 'hashed' | 'unknown'. Shared with the live
 // canary annotation, the census and the refresh script.
+// Returns 'conflict' if a page somehow carries both arm IDs (never seen; refuse to guess).
+export const experimentIds = (html) =>
+  (html.match(/serializedExperimentIds\\?"\s*:\s*\\?"([0-9,]*)/) || [])[1]?.split(',').filter(Boolean) || [];
 export function armOfHtml(html) {
-  const ids = (html.match(/serializedExperimentIds\\?"\s*:\s*\\?"([0-9,]*)/) || [])[1]?.split(',') || [];
-  for (const [name, a] of Object.entries(CSS_ARMS)) if (ids.includes(a.expId)) return name;
-  return 'unknown';
+  const ids = experimentIds(html);
+  const hits = Object.entries(CSS_ARMS).filter(([, a]) => ids.includes(a.expId)).map(([name]) => name);
+  return hits.length === 1 ? hits[0] : hits.length ? 'conflict' : 'unknown';
 }
+
+// The SPA boots from ytcfg INITIAL_ENDPOINT, which YT derives server-side from the URL alone
+// (verified 2026-12-08 against cold live loads of every route shape below). Deriving it here
+// means fixture mode never needs the live document, so no live visitor state (tracking params,
+// Set-Cookie) can reach the context, and a network hiccup can't silently boot Home instead.
+// Returns null for a URL shape we don't know — the document route then fails loudly.
+const NAMED_BROWSE = {
+  '/': 'FEmusic_home', '/explore': 'FEmusic_explore', '/moods_and_genres': 'FEmusic_moods_and_genres',
+  '/library': 'FEmusic_library_landing', '/podcasts': 'FEmusic_non_music_audio',
+  '/new_releases': 'FEmusic_new_releases', '/history': 'FEmusic_history',
+};
+const PAGE_TYPES = [['MPREb_', 'MUSIC_PAGE_TYPE_ALBUM'], ['VL', 'MUSIC_PAGE_TYPE_PLAYLIST'], ['UC', 'MUSIC_PAGE_TYPE_ARTIST']];
+function browse(browseId) {
+  const b = { browseId };
+  const pageType = PAGE_TYPES.find(([prefix]) => browseId.startsWith(prefix))?.[1];
+  if (pageType) b.browseEndpointContextSupportedConfigs = { browseEndpointContextMusicConfig: { pageType } };
+  return { browseEndpoint: b };
+}
+export function endpointForUrl(href) {
+  const u = new URL(href);
+  const path = u.pathname.replace(/\/+$/, '') || '/';
+  const q = (k) => u.searchParams.get(k);
+  let m;
+  if (NAMED_BROWSE[path]) return browse(NAMED_BROWSE[path]);
+  if ((m = path.match(/^\/browse\/([\w-]+)$/))) return browse(m[1]);
+  if ((m = path.match(/^\/channel\/(UC[\w-]+)$/))) return browse(m[1]);
+  if (path === '/playlist' && q('list')) return browse(`VL${q('list')}`);
+  if (path === '/search' && q('q')) return { searchEndpoint: { query: q('q') } };
+  // params/playerParams are YT's fixed values for a plain /watch (same on every load).
+  if (path === '/watch' && q('v')) return { watchEndpoint: { videoId: q('v'), params: '8gEAmgMDCNgE-gUA', playerParams: 'igMDCNgE' } };
+  if (path === '/settings') return { applicationSettingsEndpoint: { hack: true } };
+  return null;
+}
+
+// Per-context record of what fixture mode served and what it refused, read by
+// assertFixtureRoute() so a route problem fails the test instead of auditing the wrong page.
+const STATE = new WeakMap();
+const fixtureState = (context) => {
+  if (!STATE.has(context)) STATE.set(context, { errors: [], navs: [] });
+  return STATE.get(context);
+};
 const CSS_HEADERS = { 'content-type': 'text/css; charset=UTF-8' };
-const INITIAL_ENDPOINT = /"INITIAL_ENDPOINT":"(?:[^"\\]|\\.)*"/;
+const INITIAL_ENDPOINT = /"INITIAL_ENDPOINT"\s*:\s*"(?:[^"\\]|\\.)*"/;
 const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8' };
 const ytStatic = (f) => fs.readFileSync(new URL(`./yt-static/${f}`, import.meta.url));
 
@@ -90,11 +134,41 @@ export async function installFixture(context, page) {
   const MAIN_CSS = Buffer.concat([UTF8_BOM, ytStatic(CSS_ARMS[arm].css)]);
   const PLAYER_CSS = Buffer.concat([UTF8_BOM, ytStatic('www-player.css')]);
   const SHELL = ytStatic(CSS_ARMS[arm].shell).toString('utf8');
+  if (!INITIAL_ENDPOINT.test(SHELL)) throw new Error(`fixture: ${CSS_ARMS[arm].shell} has no INITIAL_ENDPOINT to replace`);
+  const state = fixtureState(context);
+  // Every main-frame music.youtube.com navigation, whoever ends up answering it.
+  context.on('request', (req) => {
+    if (req.resourceType() === 'document' && req.frame().parentFrame() === null
+      && /^https:\/\/music\.youtube\.com\//.test(req.url())) state.navs.push(req.url());
+  });
+  const refuse = (route, why) => {
+    const msg = `fixture: ${why}: ${route.request().url()}`;
+    state.errors.push(msg);
+    console.error(msg);
+    return route.fulfill({ status: 500, headers: HTML_HEADERS, body: `<!doctype html><title>fixture error</title><pre>${msg.replace(/</g, '&lt;')}</pre>` });
+  };
+  // Lowest-precedence catch-all (Playwright tries the most recently registered route first):
+  // a YouTube document or stylesheet that none of the routes below claimed would load LIVE
+  // and quietly un-pin the render, so refuse it and fail the test instead.
+  await context.route(/^https:\/\/[a-z.]*youtube\.com\//, (route) => {
+    const type = route.request().resourceType();
+    if (type === 'stylesheet' || (type === 'document' && route.request().frame().parentFrame() === null)) {
+      return refuse(route, `unpinned live ${type} (live-fallthrough)`);
+    }
+    return route.fallback();
+  });
+  // Unversioned tag manager in the shell: nothing to render, and a stall delays page load.
+  await context.route(/googletagmanager\.com/, (r) => r.abort());
+  // Live music.youtube.com requests that render nothing but answer with Set-Cookie
+  // (VISITOR_INFO1_LIVE, YSC, __Secure-YNID, __Secure-ROLLOUT_TOKEN, ...): the web-app manifest,
+  // the service worker and the establish_zw ping. Refused so no live visitor identity is
+  // seeded into the context; assertFixtureRoute checks that none got in another way.
+  await context.route(/^https:\/\/music\.youtube\.com\/(manifest\.webmanifest|sw\.js|establish_zw)/, (r) => r.abort());
   // Match loosely (rs=/am=/br= vary per deploy and per experiment) — ANY main bundle or
   // player stylesheet the page asks for gets the vendored copy for the selected arm.
   await context.route(/music\.youtube\.com\/s\/_\/ytmusicweb\/_\/ss\//, (r) =>
     r.fulfill({ status: 200, headers: CSS_HEADERS, body: MAIN_CSS }));
-  await context.route(/music\.youtube\.com\/s\/player\/[^/]+\/www-player\.css/, (r) =>
+  await context.route(/(music|www)\.youtube\.com\/s\/player\/[^/]+\/www-player\.css/, (r) =>
     r.fulfill({ status: 200, headers: CSS_HEADERS, body: PLAYER_CSS }));
 
   // youtubei API -> fake fixtures (unknown endpoints pass through: att/get, log_event, ...)
@@ -134,23 +208,20 @@ export async function installFixture(context, page) {
   // (the transform drops streamingData, but YT's player may still probe googlevideo).
   await context.route(/googlevideo\.com/, (r) => r.abort());
 
-  // Document: the vendored shell for the selected arm (never the live one). SSR neutralizer:
-  // home/explore/moods/guide ship inline in ytcfg.set({YTMUSIC_INITIAL_DATA: initialData}) on
-  // cold load (no XHR to intercept). The vendored shell has that data stripped, and the
-  // replace below empties the array regardless, so the SPA re-fetches every surface via the
-  // browse/guide XHR — which the youtubei route above serves as fake. Scoped to the SPA
-  // document routes (never youtubei), and only answers main-frame documents.
-  await context.route(/music\.youtube\.com\/(explore|library|moods_and_genres|search|settings|podcasts|watch|browse\/|playlist\?|channel\/|$|\?)/, async (route) => {
-    if (route.request().resourceType() !== 'document') return route.fallback();
-    // One shell serves every SPA route. The only route-specific field the SPA boots from is
-    // ytcfg INITIAL_ENDPOINT (browse/watch/search endpoint for the URL), which YT derives
-    // server-side from the path. So the live document is still fetched, but ONLY that field
-    // is lifted from it into the vendored shell — no live experiment, arm or CSS leaks in.
-    const live = await route.fetch().then((r) => r.text()).catch(() => '');
-    const endpoint = live.match(INITIAL_ENDPOINT);
-    if (!endpoint) console.error(`fixture: no INITIAL_ENDPOINT in live ${route.request().url()} — page boots as home`);
+  // Document: the vendored shell for the selected arm (never the live one), for EVERY
+  // main-frame music.youtube.com document. SSR neutralizer: home/explore/moods/guide ship inline
+  // in ytcfg.set({YTMUSIC_INITIAL_DATA: initialData}) on cold load (no XHR to intercept). The
+  // vendored shell has that data stripped, and the replace below empties the array regardless,
+  // so the SPA re-fetches every surface via the browse/guide XHR, which the youtubei route
+  // above serves as fake. The one route-specific field, INITIAL_ENDPOINT, is derived from the
+  // URL (endpointForUrl); an unknown URL shape is refused rather than booted as Home.
+  await context.route(/^https:\/\/music\.youtube\.com\//, async (route) => {
+    const req = route.request();
+    if (req.resourceType() !== 'document' || req.frame().parentFrame() !== null) return route.fallback();
+    const endpoint = endpointForUrl(req.url());
+    if (!endpoint) return refuse(route, 'no INITIAL_ENDPOINT mapping for this URL shape (add it to endpointForUrl)');
     const html = SHELL
-      .replace(INITIAL_ENDPOINT, (m) => (endpoint ? endpoint[0] : m))
+      .replace(INITIAL_ENDPOINT, () => `"INITIAL_ENDPOINT":${JSON.stringify(JSON.stringify(endpoint))}`)
       .replace("'YTMUSIC_INITIAL_DATA': initialData", "'YTMUSIC_INITIAL_DATA': []")
       // Fake the logged-in flag so the chrome renders the avatar/account UI even with NO real
       // session (CI runs auth-free). Everything behind it — account_menu, guide, the avatar
@@ -177,6 +248,32 @@ export async function installFixture(context, page) {
   }
 }
 
+// Per-test guard (call in afterEach): fails the test if fixture mode refused a request, or if
+// the page did not boot the endpoint fixture mode served for its last document. Without it a
+// route problem could leave the test auditing some other screen and still pass.
+// Server-issued YouTube visitor/session cookies. Fixture mode must never hold any of them.
+const VISITOR_COOKIES = ['VISITOR_INFO1_LIVE', 'VISITOR_PRIVACY_METADATA', 'YSC', '__Secure-YNID',
+  '__Secure-ROLLOUT_TOKEN', '__Secure-YEC', 'LOGIN_INFO', 'SID', 'HSID', 'SSID', 'APISID', 'SAPISID'];
+// A skipped test (e.g. a modal whose opener failed) is still checked for refused requests, so
+// a route problem can't hide behind the skip.
+export async function assertFixtureRoute(page, info) {
+  if (process.env.YTM_LIVE) return;
+  const state = STATE.get(page.context());
+  if (!state) throw new Error('assertFixtureRoute: installFixture was not called for this context');
+  if (state.errors.length) throw new Error(`fixture route errors:\n  ${state.errors.join('\n  ')}`);
+  const visitor = (await page.context().cookies()).filter((c) => VISITOR_COOKIES.includes(c.name)).map((c) => c.name);
+  if (visitor.length) throw new Error(`fixture: live visitor cookies reached the context: ${visitor.join(', ')}`);
+  if (info?.status === 'skipped' && !state.navs.length) return;
+  const url = state.navs.at(-1);
+  if (!url) throw new Error('fixture: the page never loaded a music.youtube.com document');
+  const expected = endpointForUrl(url);
+  const booted = await page.evaluate(() => window.ytcfg?.get?.('INITIAL_ENDPOINT')).catch(() => undefined);
+  const parsed = typeof booted === 'string' ? JSON.parse(booted) : booted;
+  if (JSON.stringify(parsed) !== JSON.stringify(expected)) {
+    throw new Error(`fixture: page booted ${JSON.stringify(parsed)}, expected ${JSON.stringify(expected)} for ${url}`);
+  }
+}
+
 // Tag the running test with the CSS arm its page loaded (`yt-css-arm` annotation in the HTML
 // report), so a red live canary names its arm. Fixture runs record the vendored arm they pin.
 export function annotateArm(page, info) {
@@ -188,6 +285,7 @@ export function annotateArm(page, info) {
   page.on('response', async (r) => {
     if (tagged || r.request().resourceType() !== 'document' || r.frame() !== page.mainFrame()
       || !/^https:\/\/music\.youtube\.com\//.test(r.url())) return;
+    if (r.status() >= 300 && r.status() < 400) return;   // a redirect has no body; tag the final page
     tagged = true;
     const arm = await r.text().then(armOfHtml).catch(() => 'unknown');
     info.annotations.push({ type: 'yt-css-arm', description: `${arm} (live)` });

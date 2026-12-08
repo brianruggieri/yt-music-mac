@@ -3,7 +3,7 @@ import { loadEngineScript } from '../lib/engine.js';
 import { auditContrast } from '../lib/audit.js';
 import { BASE, SCREENS, INTERACTIONS } from '../screens.js';
 import { PLAYER_STATES } from '../lib/player-mock.js';
-import { installFixture, annotateArm } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -19,6 +19,9 @@ test.beforeEach(async ({ page, context }) => {
   if (!process.env.YTM_LIVE) await installFixture(context, page);
   await page.addInitScript({ content: ENGINE });
 });
+// Fail (not skip, not pass) when fixture mode refused a request or the page booted some
+// other screen than the one requested.
+test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 async function settle(page, mode) {
   await page.waitForLoadState('domcontentloaded');

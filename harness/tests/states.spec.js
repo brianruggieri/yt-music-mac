@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { PROBE } from '../lib/probe-inpage.js';
 import { BASE, SCREENS } from '../screens.js';
-import { installFixture, annotateArm } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -23,6 +23,9 @@ test.beforeEach(async ({ page, context }) => {
   await page.addInitScript({ content: PROBE });
   await page.addInitScript({ content: `window.__ytmContentText = ${CONTENT_TEXT.toString()};` });
 });
+// Fail (not skip, not pass) when fixture mode refused a request or the page booted some
+// other screen than the one requested.
+test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 const MAX_TAB = 160;   // cap the focus walk so it can't run unbounded
 const HOVER_TIMEOUT = 1500;

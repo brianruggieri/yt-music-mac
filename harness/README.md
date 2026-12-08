@@ -113,8 +113,9 @@ YTM_CSS_ARM=hashed npm test      # hashed arm, gated against the SAME baselines 
 ```
 
 Both arms share one baseline set. If an arm diverges, suspect the engine before forking
-the snapshots. Fixture runs still fetch YouTube's JS, fonts and the route's document (only
-`INITIAL_ENDPOINT` is taken from it), so they need network. Long runs on a laptop should
+the snapshots. Fixture runs still fetch YouTube's JS bundles and fonts, so they need
+network; the document itself is never fetched (its `INITIAL_ENDPOINT` is derived from the
+URL, and an unmapped URL fails the test). Long runs on a laptop should
 be wrapped in `caffeinate -ims` so macOS maintenance sleep can't stall them into 90s
 timeouts.
 

@@ -13,7 +13,7 @@ export default defineConfig({
   // ambiguous (a local-engine failure looks identical to a YT redesign in the run list). They
   // stay fully covered by the deterministic fixture gate, which runs them on every push.
   testIgnore: process.env.YTM_LIVE
-    ? ['**/theme-transition.spec.js', '**/fs-controls-util.spec.js']
+    ? ['**/theme-transition.spec.js', '**/fs-controls-util.spec.js', '**/scrub.spec.js', '**/fixture-guard.spec.js']
     : [],
   timeout: 90_000,
   expect: { timeout: 15_000 },
