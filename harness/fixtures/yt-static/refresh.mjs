@@ -13,6 +13,7 @@
 // arms, and eyeball any screenshot diffs before re-baselining (see README.md).
 import fs from 'fs';
 import { CSS_ARMS, armOfHtml } from '../fixture.mjs';
+import { scrub } from './scrub.mjs';   // also refuses to return a shell with tokens left
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 const here = (f) => new URL(`./${f}`, import.meta.url);
@@ -37,25 +38,6 @@ async function get(url) {
 
 const expIds = (html) => (html.match(/serializedExperimentIds":"([0-9,]*)/) || [])[1]?.split(',') || [];
 const cssUrl = (html) => (html.match(/https:\/\/music\.youtube\.com\/s\/_\/ytmusicweb\/_\/ss\/[^"']+/) || [])[0];
-
-// Scrub the shell down to what the SPA needs to boot. Nothing account- or machine-specific
-// may be committed: the request's IP (remoteHost), visitor identifiers, and the XSRF token
-// are blanked, and the server-rendered initial data (YT's logged-out home + guide, ~550KB,
-// which fixture mode discards anyway) is dropped.
-function scrub(html) {
-  const out = html
-    .replace(/try \{const initialData = \[\];[\s\S]*?ytcfg\.set\(\{'YTMUSIC_INITIAL_DATA': initialData\}\);\} catch \(e\) \{\}/,
-      "try {const initialData = [];ytcfg.set({'YTMUSIC_INITIAL_DATA': initialData});} catch (e) {}")
-    .replace(/"remoteHost":"[^"]*"/g, '"remoteHost":""')
-    .replace(/"(VISITOR_DATA|visitorData|DATASYNC_ID|XSRF_TOKEN)":"[^"]*"/g, '"$1":""')
-    .replace(/\\x22(visitorData|remoteHost)\\x22:\\x22[^\\]*\\x22/g, '\\x22$1\\x22:\\x22\\x22');
-  // Hard check: no IPv4/IPv6 address may survive.
-  const ip = out.match(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/)
-    || out.match(/(?<![0-9a-f:])[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){7}(?![0-9a-f:])/i);
-  if (ip) throw new Error(`refresh: scrubbed shell still contains an address-like string at offset ${ip.index}`);
-  if (out.includes('initialData.push')) throw new Error('refresh: initial data not stripped');
-  return out;
-}
 
 const arms = process.argv[2] ? [process.argv[2]] : Object.keys(CSS_ARMS);
 for (const arm of arms) {

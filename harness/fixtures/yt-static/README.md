@@ -27,12 +27,30 @@ live.
 
 ### What the shells are scrubbed of
 
-`refresh.mjs` blanks the request's IP address (`remoteHost`), the visitor identifiers
-(`VISITOR_DATA`, `visitorData`, `DATASYNC_ID`) and `XSRF_TOKEN`. It also drops the
-server-rendered initial data, which is YouTube's logged-out home and guide; fixture
-mode discards it anyway. The script refuses to write a shell that still contains an
-IPv4 or IPv6 address. The shells are logged-out captures, so they hold no account
-data.
+`scrub.mjs` (run by `refresh.mjs` on every capture, and runnable on its own to re-scrub the
+committed shells in place) removes everything machine-, visitor- or session-specific:
+
+- **Blanked:** the request's IP address (`remoteHost`), visitor identifiers
+  (`VISITOR_DATA`, `visitorData`, `DATASYNC_ID`, `datasyncId`), `XSRF_TOKEN`, per-visitor
+  experiment/rollout IDs (`deviceExperimentId`, `rolloutToken`, `appInstallData`),
+  per-load logging IDs (`EVENT_ID`, `clickTrackingParams`), the per-load config-cache
+  blobs (`SERIALIZED_CLIENT_CONFIG_DATA`, `SERIALIZED_COLD_HASH_DATA`,
+  `SERIALIZED_HOT_HASH_DATA`, `configData`), and the `ytAtN({'T': …})` attestation token.
+- **Rewritten:** the CSP nonces (random per response) are replaced with one fixed value, so
+  nonce'd tags still match each other.
+- **Dropped:** the server-rendered initial data, which is YouTube's logged-out home and
+  guide; fixture mode discards it anyway.
+- **Kept on purpose:** `serializedExperimentIds` and the experiment flags, because they
+  decide the arm and the layout, and `TIME_CREATED_MS`, which is a capture timestamp, not an
+  identifier.
+
+`assertScrubbed()` refuses to accept a shell that still holds a value for any blanked field,
+an attestation token, a foreign nonce, or anything matching an IPv4 or IPv6 address. The
+shells are logged-out captures, so they hold no account data.
+
+```bash
+node fixtures/yt-static/scrub.mjs fixtures/yt-static/shell-*.html   # re-scrub in place
+```
 
 ## Why the shell had to be pinned too
 
