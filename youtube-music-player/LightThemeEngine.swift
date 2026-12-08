@@ -275,6 +275,19 @@ enum LightThemeEngine {
             // inline from page content (a dark value the cascade can't reach). Pin it
             // to the light surface so both the header and the scroll bar read light.
             ['#nav-bar-background', 'background: var(--ytmusic-background)'],
+            // Artist/album hero title (Dec 2026 layout). The header grew taller, so the title now
+            // sits ~60px into .gradient-container, where YT's fade (solid only for its bottom 9%)
+            // is still ~30% opaque — and YT also lays a 40% black film (.content-container-wrapper,
+            // 60% when the description is expanded) over the photo. In dark that film helps the
+            // white title; in light it leaves the dark title on dark hair: ~1.2:1. Drop the film
+            // (it's there to darken, which light never wants) and make the fade go solid exactly
+            // at the gradient's own top padding — where the content starts — so the title, bio
+            // and buttons always sit on the light surface whatever the photo or header height
+            // (measured 6.7:1 on both CSS arms, with an all-black photo, and expanded). The photo
+            // still shows above, fading into the page over that padding band.
+            ['ytmusic-immersive-header-renderer .content-container-wrapper', 'background-color: transparent'],
+            ['ytmusic-immersive-header-renderer .gradient-container',
+                'background: linear-gradient(180deg, var(--ytmusic-static-clear-black) 0, var(--ytmusic-background) var(--ytmusic-immersive-header-gradient-padding-top))'],
             // The sidebar wrapper uses --ytmusic-background too; on immersive pages YT
             // poisons that token dark, so pin the strip to a fixed light surface.
             ['#guide-wrapper', 'background-color: rgb(243, 243, 243)'],
