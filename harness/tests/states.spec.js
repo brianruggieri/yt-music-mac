@@ -20,10 +20,26 @@ test.beforeEach(async ({ page, context }) => {
   if (!process.env.YTM_LIVE) await installFixture(context);   // deterministic fixtures (YTM_LIVE=1 for live)
   await page.addInitScript({ content: ENGINE });
   await page.addInitScript({ content: PROBE });
+  await page.addInitScript({ content: `window.__ytmContentText = ${CONTENT_TEXT.toString()};` });
 });
 
 const MAX_TAB = 160;   // cap the focus walk so it can't run unbounded
 const HOVER_TIMEOUT = 1500;
+
+// Visible text-bearing elements inside the page body (ytmusic-app #content), i.e. real page
+// content rather than the app shell. Measured on the fixtures: 0 while only the shell is up,
+// 6 on the sparsest real page (self-mix), dozens to hundreds elsewhere.
+const CONTENT_TEXT = () => {
+  const root = document.querySelector('ytmusic-app #content');
+  if (!root) return 0;
+  let n = 0;
+  for (const e of root.querySelectorAll('*')) {
+    if (!e.getClientRects().length) continue;
+    for (const c of e.childNodes) if (c.nodeType === 3 && c.textContent.trim().length > 1) { n++; break; }
+  }
+  return n;
+};
+const MIN_CONTENT = 3;
 
 async function settle(page, mode) {
   const want = mode === 'dark' ? 'dark' : 'light';
@@ -32,16 +48,21 @@ async function settle(page, mode) {
   // otherwise we'd sweep a half-loaded page and pass vacuously.
   // Short pages (album-detail ~176px, library, self-mix, moods) never pass "max > 400", and
   // used to burn the full 20s timeout every run — ~70s per project, a quarter of this file.
-  // So also accept a page whose scroll height has held still for 1.5s once 5s have passed:
-  // long pages still wait for real content, short ones stop waiting once they're done growing.
-  await page.waitForFunction(() => {
-    const p = window.__ytmProbe; if (!p) return false;
-    const max = p.scrollInfo().max, now = performance.now(), s = (window.__ytmSettle ||= { max: -1, since: now, t0: now });
-    if (max !== s.max) { s.max = max; s.since = now; }
-    return max > 400 || (now - s.t0 > 5000 && now - s.since > 1500);
-  }, null, { timeout: 20_000, polling: 250 }).catch(() => {});
+  // So also accept a short page once it HAS content and its scroll height + content count have
+  // held still for 1.5s (after 5s). Requiring content keeps a bare shell — scroll range 0 for
+  // 5s while a slow content request is still in flight — from passing as "settled".
+  await page.waitForFunction((min) => {
+    const p = window.__ytmProbe; if (!p || !window.__ytmContentText) return false;
+    const max = p.scrollInfo().max, txt = window.__ytmContentText(), now = performance.now();
+    const sig = max + ':' + txt, s = (window.__ytmSettle ||= { sig: '', since: now, t0: now });
+    if (sig !== s.sig) { s.sig = sig; s.since = now; }
+    return max > 400 || (txt >= min && now - s.t0 > 5000 && now - s.since > 1500);
+  }, MIN_CONTENT, { timeout: 20_000, polling: 250 }).catch(() => {});
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.waitForTimeout(3000);
+  // Never sweep an empty page: with no labels or controls the audits below find nothing and pass.
+  const txt = await page.evaluate(CONTENT_TEXT);
+  expect(txt, 'page content never rendered — refusing to audit an empty page').toBeGreaterThanOrEqual(MIN_CONTENT);
 }
 
 // Empty/near-empty surfaces (no scroll area, few controls) have nothing to sweep — the
