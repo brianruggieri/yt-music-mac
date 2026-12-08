@@ -135,3 +135,26 @@ as unstyled or missing elements, or a shell whose JS URL 404s.
 
 If YouTube ends the CSS experiment, delete the dead arm's shell and CSS, its
 `CSS_ARMS` entry and its row in `known-arms.json`.
+
+## Known limitations / follow-ups
+
+Found in the PR #47 re-review and deliberately left for a follow-up:
+
+- **refresh.mjs publish order.** Files are validated before anything is written, but the
+  final renames are sequential (shell first). A failure between renames can still leave a
+  new shell next to the old CSS. Staging files use fixed names (`.<file>.tmp`), so two
+  overlapping refreshes, even for different arms, can collide on `.www-player.css.tmp`.
+  Run one refresh at a time and check `git diff --stat` afterwards.
+- **Scrub blind spots outside YT's current format.** `scrub()`/`assertScrubbed()` match
+  quoted keys (plain or escaped JSON). They miss a visitor string under an unquoted JS
+  property, a `ytAtN` call written with extra whitespace before `(`, IPv6 written as `::`
+  followed by seven groups, and a spaced `initialData.push (` call outside the canonical
+  SSR block. The committed shells pass a manual inspection; a capture in a new format
+  should be read by a human before committing.
+- **Search text containing `</script>`.** `INITIAL_ENDPOINT` is double JSON-encoded, which
+  escapes it for JavaScript but not for HTML, so a search query with a literal `</script>`
+  would end the inline script early. No spec searches for that.
+- **Guard attribution is context-wide.** `assertFixtureRoute` checks the last main-frame
+  navigation of the whole browser context, so a second tab can make a correct page fail,
+  and an in-app (same-document) navigation is checked against the original boot endpoint.
+  The specs use one page per test and assert content separately.
