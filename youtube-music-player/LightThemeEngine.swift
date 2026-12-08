@@ -357,6 +357,16 @@ enum LightThemeEngine {
             // design); light drops it so the card stays the flat defined surface.
             ['ytmusic-card-shelf-renderer .immersive-background',
                 'display: none'],
+            // YT (Dec 2026) splits that card into two panels: in dark the hero half lifts on a
+            // rgba(255,255,255,.1) ::before and the track list on a .05 one. Inverted literally
+            // they stack on the card fill above as a heavy grey slab (left ~#d9d9d9 against the
+            // #f3f3f3 page). Keep YT's hierarchy (hero panel a step deeper than the list) but at
+            // light-surface strength. The extra type selector out-specifies the scanner's own
+            // inversion of these ::before rules (same !important, emitted later).
+            ['ytmusic-card-shelf-renderer .card-content-container.ytmusic-card-shelf-renderer::before',
+                'background: rgba(0,0,0,0.03)'],
+            ['ytmusic-card-shelf-renderer .undercards-container.ytmusic-card-shelf-renderer::before',
+                'background: rgba(0,0,0,0.015)'],
             // …but that card fill has padding:0, so a card-shelf whose header text sits at the
             // card's edge (the self-channel "Personal mix" auto-mix card: a "PRIVATE" badge +
             // bold heading in the top-left, no hero thumbnail to inset it) gets jammed against

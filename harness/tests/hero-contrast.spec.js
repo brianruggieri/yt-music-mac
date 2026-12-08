@@ -27,7 +27,9 @@ async function openArtist(page, mode) {
     // not something to fail on — under load it can land late. Light must have it.
     .catch((e) => { if (mode === 'light') throw e; });
   await page.waitForSelector('ytmusic-immersive-header-renderer h1', { state: 'attached', timeout: 20_000 });
-  await page.waitForLoadState('networkidle').catch(() => {});
+  // Bounded: Playwright's default navigation timeout is 0, so an unbounded networkidle wait
+  // could hold until the 90s test timeout under load.
+  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
   // The film's background-color has a 0.5s transition; let it land.
   await page.waitForTimeout(1500);
 }
@@ -38,7 +40,10 @@ async function titleBackdropContrast(page) {
   const fg = await h1.evaluate((e) => getComputedStyle(e.querySelector('.title') || e).color);
   // The text lives in a child yt-formatted-string with its own colour: hide every node.
   await h1.evaluate((e) => { for (const n of [e, ...e.querySelectorAll('*')]) n.style.setProperty('color', 'transparent', 'important'); });
-  const png = await h1.screenshot();
+  // A clipped page screenshot, not h1.screenshot(): the element form waits for the header to be
+  // "stable", which it may never be under load while YT animates it.
+  const box = await h1.boundingBox();
+  const png = await page.screenshot({ clip: box, animations: 'disabled' });
   return page.evaluate(async ({ b64, fg }) => {
     const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
     const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
