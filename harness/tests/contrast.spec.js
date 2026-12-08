@@ -3,7 +3,7 @@ import { loadEngineScript } from '../lib/engine.js';
 import { auditContrast } from '../lib/audit.js';
 import { BASE, SCREENS, INTERACTIONS } from '../screens.js';
 import { PLAYER_STATES } from '../lib/player-mock.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -12,12 +12,16 @@ const ENGINE = loadEngineScript();
 // per-project via `colorScheme`, so the engine applies light in the light project
 // and stays inert (native dark) in the dark project.
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   // Deterministic fake fixtures by default (frozen content → stable screenshots, no PII,
   // reliable modal triggers). Set YTM_LIVE=1 to run against real music.youtube.com (the
   // old canary mode — catches YT redesigns, but rotates content and can flaky-skip modals).
   if (!process.env.YTM_LIVE) await installFixture(context, page);
   await page.addInitScript({ content: ENGINE });
 });
+// Fail (not skip, not pass) when fixture mode refused a request or the page booted some
+// other screen than the one requested.
+test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 async function settle(page, mode) {
   await page.waitForLoadState('domcontentloaded');
@@ -46,6 +50,13 @@ async function settle(page, mode) {
   // its focus rules as `html[data-ytm-mode="light"] [tabindex]:focus-visible` (specificity
   // 0,3,1) and appends its sheet LAST in <html>, so a plain reset loses on specificity AND
   // source order. Repeat the html attribute to reach (0,4,1) and win outright.
+  await hideFocusRings(page);
+}
+
+// A style tag lives in ONE document: openers that navigate (the player states go to /watch)
+// drop it, so it's re-applied after open() too — otherwise whatever the opener left focused
+// (e.g. the previous-track button) is photographed with its ring, nondeterministically.
+async function hideFocusRings(page) {
   await page.addStyleTag({
     content: 'html[data-ytm-mode][data-ytm-mode][data-ytm-mode] *:focus-visible,' +
              'html[data-ytm-mode][data-ytm-mode][data-ytm-mode] *:focus { outline: none !important; }',
@@ -106,9 +117,13 @@ for (const ix of INTERACTIONS) {
     try {
       await ix.open(page);
     } catch (e) {
+      // Fixtures make every opener deterministic, so a failure there is a real break: fail.
+      // Live content rotates and can legitimately lack an opener target: skip.
+      if (!process.env.YTM_LIVE) throw e;
       console.log(`\n⏭ modal:${ix.name} could not open → ${e.message.split('\n')[0]}`);
       test.skip(true, `could not open ${ix.name}: ${e.message}`);
     }
+    await hideFocusRings(page);
     await page.waitForTimeout(1200); // let the engine theme the freshly-opened surface
 
     if (!process.env.YTM_LIVE) {

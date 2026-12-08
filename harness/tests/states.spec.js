@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { PROBE } from '../lib/probe-inpage.js';
 import { BASE, SCREENS } from '../screens.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -17,22 +17,56 @@ const ENGINE = loadEngineScript();
 // :hover/:active can't be faked from JS and :focus-visible needs real keyboard, so
 // these are driven with Playwright's real input, not synthetic events.
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   if (!process.env.YTM_LIVE) await installFixture(context);   // deterministic fixtures (YTM_LIVE=1 for live)
   await page.addInitScript({ content: ENGINE });
   await page.addInitScript({ content: PROBE });
+  await page.addInitScript({ content: `window.__ytmContentText = ${CONTENT_TEXT.toString()};` });
 });
+// Fail (not skip, not pass) when fixture mode refused a request or the page booted some
+// other screen than the one requested.
+test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 const MAX_TAB = 160;   // cap the focus walk so it can't run unbounded
 const HOVER_TIMEOUT = 1500;
+
+// Visible text-bearing elements inside the page body (ytmusic-app #content), i.e. real page
+// content rather than the app shell. Measured on the fixtures: 0 while only the shell is up,
+// 6 on the sparsest real page (self-mix), dozens to hundreds elsewhere.
+const CONTENT_TEXT = () => {
+  const root = document.querySelector('ytmusic-app #content');
+  if (!root) return 0;
+  let n = 0;
+  for (const e of root.querySelectorAll('*')) {
+    if (!e.getClientRects().length) continue;
+    for (const c of e.childNodes) if (c.nodeType === 3 && c.textContent.trim().length > 1) { n++; break; }
+  }
+  return n;
+};
+const MIN_CONTENT = 3;
 
 async function settle(page, mode) {
   const want = mode === 'dark' ? 'dark' : 'light';
   await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, want, { timeout: 20_000 }).catch(() => {});
   // Wait for content to actually populate (a real, viewport-sized scroll area appears),
   // otherwise we'd sweep a half-loaded page and pass vacuously.
-  await page.waitForFunction(() => window.__ytmProbe && window.__ytmProbe.scrollInfo().max > 400, null, { timeout: 20_000 }).catch(() => {});
+  // Short pages (album-detail ~176px, library, self-mix, moods) never pass "max > 400", and
+  // used to burn the full 20s timeout every run — ~70s per project, a quarter of this file.
+  // So also accept a short page once it HAS content and its scroll height + content count have
+  // held still for 1.5s (after 5s). Requiring content keeps a bare shell — scroll range 0 for
+  // 5s while a slow content request is still in flight — from passing as "settled".
+  await page.waitForFunction((min) => {
+    const p = window.__ytmProbe; if (!p || !window.__ytmContentText) return false;
+    const max = p.scrollInfo().max, txt = window.__ytmContentText(), now = performance.now();
+    const sig = max + ':' + txt, s = (window.__ytmSettle ||= { sig: '', since: now, t0: now });
+    if (sig !== s.sig) { s.sig = sig; s.since = now; }
+    return max > 400 || (txt >= min && now - s.t0 > 5000 && now - s.since > 1500);
+  }, MIN_CONTENT, { timeout: 20_000, polling: 250 }).catch(() => {});
   await page.waitForLoadState('networkidle').catch(() => {});
   await page.waitForTimeout(3000);
+  // Never sweep an empty page: with no labels or controls the audits below find nothing and pass.
+  const txt = await page.evaluate(CONTENT_TEXT);
+  expect(txt, 'page content never rendered — refusing to audit an empty page').toBeGreaterThanOrEqual(MIN_CONTENT);
 }
 
 // Empty/near-empty surfaces (no scroll area, few controls) have nothing to sweep — the
@@ -43,11 +77,17 @@ const NO_STATE_SWEEP = new Set(['search-empty']);
 for (const screen of SCREENS) {
   if (NO_STATE_SWEEP.has(screen.name)) continue;
   test(`states: ${screen.name}`, async ({ page }, info) => {
+    // Live dark sweeps only YT's OWN dark theme (the engine is inert in dark), so on the canary
+    // it can't tell us anything about our code — and it was the slowest file there (~5m). The
+    // fixture gate still runs dark, which is where "engine stays inert" is actually asserted.
+    test.skip(!!process.env.YTM_LIVE && info.project.name === 'dark', 'live dark state sweep dropped: audits YT, not us');
     // Runs in BOTH light and dark. Light audits our theme; dark is a canary — it asserts the
     // engine stays inert (native dark unbroken) and that YT dark stays accessible. Fixtures
     // make dark deterministic, so this is stable rather than the old flaky live sweep.
+    const t = { start: Date.now() };          // per-phase wall time, printed with coverage
     await page.goto(BASE + screen.path, { waitUntil: 'commit' });
     await settle(page, info.project.name);
+    t.settle = Date.now();
 
     const issues = [];          // hard: text-contrast failures (gate)
     const notes = [];           // soft: missing focus rings, off-screen focus (report)
@@ -92,6 +132,7 @@ for (const screen of SCREENS) {
       y = Math.min(info.max, y + Math.round(info.client * 0.85));
     }
     cov.scrollSteps = steps + 1;
+    t.scroll = Date.now();
     await page.evaluate(() => window.__ytmProbe.scrollTo(0));
     await page.waitForTimeout(300);
 
@@ -114,6 +155,7 @@ for (const screen of SCREENS) {
       if (i - lastNew > 16) break;   // no NEW focus target in 16 tabs -> order exhausted
     }
     cov.focused = seenFocus.size;
+    t.focus = Date.now();
 
     // ---- 3) HOVER SWEEP (real pointer; re-enumerate at several scroll depths so we
     //        cover component types throughout the page, not just the first viewport) ----
@@ -139,8 +181,11 @@ for (const screen of SCREENS) {
       await sweepHover();
     }
     await page.evaluate(() => window.__ytmProbe.scrollTo(0));
+    t.hover = Date.now();
+    const sec = (a, b) => ((t[b] - t[a]) / 1000).toFixed(1) + 's';
+    const phases = `settle ${sec('start', 'settle')}, scroll ${sec('settle', 'scroll')}, focus ${sec('scroll', 'focus')}, hover ${sec('focus', 'hover')}`;
 
-    console.log(`\n— states: ${screen.name} — coverage: scroll=${cov.scrollSteps} steps (max ${cov.scrollMax}px), tabs=${cov.tabs} focused=${cov.focused} distinct, hover=${cov.hoverReps} component types, ${cov.interactiveTotal} interactive total | ${issues.length} contrast issue(s), ${[...new Set(notes)].length} note(s)`);
+    console.log(`\n— states: ${screen.name} — coverage: scroll=${cov.scrollSteps} steps (max ${cov.scrollMax}px), tabs=${cov.tabs} focused=${cov.focused} distinct, hover=${cov.hoverReps} component types, ${cov.interactiveTotal} interactive total | ${issues.length} contrast issue(s), ${[...new Set(notes)].length} note(s) | ${phases}`);
     if (issues.length || notes.length) {
       if (issues.length) console.log('  CONTRAST:\n    ' + issues.join('\n    '));
       if (notes.length) console.log('  NOTES:\n    ' + [...new Set(notes)].join('\n    '));

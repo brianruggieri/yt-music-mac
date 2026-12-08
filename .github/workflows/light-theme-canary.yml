@@ -10,6 +10,9 @@
 # never "a local unit test raced on a slow runner". (It used to mean either; that ambiguity
 # cost three weeks of a red canary in Jul/Aug 2026.)
 #
+# Each live test carries a `yt-css-arm` annotation (in the HTML report) naming the CSS arm
+# that load got, so a red canary says whether it failed on the literal or the hashed arm.
+#
 # Flakiness is expected (rotating content, missing modal triggers -> those tests skip, not
 # fail). retries:2 (playwright.config) absorbs transient jitter; a persistent contrast
 # failure is the real alert. A scheduled-run failure notifies the repo admins by default.
@@ -21,9 +24,44 @@ on:
   workflow_dispatch: {}
 
 jobs:
+  # CSS-arm census: YT A/B-serves its stylesheet (literal vs hashed-variable colours, see
+  # harness/fixtures/yt-static/README.md). The fixture gate runs against vendored copies of
+  # both arms; this samples ~20 cold live loads and raises a ::warning when YT serves a build
+  # we haven't vendored/listed, a load lands in neither arm, or one arm hits 100%. Warnings
+  # only — it never fails the run. Plain Node fetch, so a cheap Linux runner is enough.
+  census:
+    name: css arm census
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sample live CSS arms
+        run: |
+          node fixtures/yt-static/census.mjs 20 | tee census.txt
+          { echo '```'; cat census.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
   canary:
+    # Light only. Live dark asserts nothing about OUR code: the engine is inert in dark, the
+    # state sweep skips live dark, contrast audits light only, and live mode skips the pixel
+    # gate — so a dark leg could not fail on a theme regression, only burn ~5m of runner. The
+    # fixture gate (light-theme-gate.yml) still runs dark, deterministically, where "engine
+    # stays inert in dark" is actually checked by screenshot. Kept as a one-entry matrix so
+    # re-adding a leg is a one-word change if dark ever gains a live assertion.
+    # The macOS runner has 3 vCPUs → Playwright runs ONE worker; more would make the
+    # render-vs-engine race this canary hunts flakier, not faster.
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [light]
+    name: canary (${{ matrix.project }})
     runs-on: macos-latest
-    timeout-minutes: 50
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: harness
@@ -79,11 +117,11 @@ jobs:
         env:
           YTM_LIVE: '1'
           YTM_AUTH: ${{ steps.auth.outputs.have == '1' && './auth.json' || '' }}
-        run: npx playwright test
+        run: npm test -- --project ${{ matrix.project }}
       - name: Upload canary report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: canary-report
+          name: canary-report-${{ matrix.project }}
           path: harness/playwright-report/
           retention-days: 30

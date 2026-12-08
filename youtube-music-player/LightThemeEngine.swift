@@ -547,7 +547,19 @@ enum LightThemeEngine {
         // ones that name a surface and keep alpha for everything else. Getting this
         // backwards is what made carousel bylines and list-row durations flash blank
         // until the runtime rescue caught up (weekly live canary, 2026-09-07).
-        function isFilmToken(p) { return /background|overlay|scrim|ripple|shadow|highlight|hover|press|touch|fill|selected|active/i.test(p); }
+        // A TEXT role wins over a surface word in the same name: YT's secondary-text token is
+        // --ytmusic-overlay-text-secondary ("text ON an overlay"), and "overlay" alone made it
+        // a film — damped to ~8% black, so lazy carousel subtitles flashed invisible until the
+        // rescue caught up (live canary, 2026-12-07). Key on the role suffix, not bare "text":
+        // --yt-live-chat-text-input-field-…-background-… really is a film. And a SURFACE noun
+        // AFTER the role names the surface behind that text (…-text-secondary-background), so
+        // that one is a film again; state words after it (…-text-secondary-hover) stay text.
+        const FILM_WORD_RE = /background|overlay|scrim|ripple|shadow|highlight|hover|press|touch|fill|selected|active/i;
+        function isTextToken(p) {
+            const m = p.match(/-text-(primary|secondary|disabled)(.*)$/i);
+            return !!m && !/background|overlay|scrim|ripple|shadow|highlight|fill/i.test(m[2]);
+        }
+        function isFilmToken(p) { return !isTextToken(p) && FILM_WORD_RE.test(p); }
         function isGray(c) { return c && Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b) <= 16; }
         function lumOf(c) { return (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255; }
         function isLightGray(c) { return c && c.a !== 0 && isGray(c) && lumOf(c) >= 0.5; }
@@ -588,9 +600,160 @@ enum LightThemeEngine {
         //   2. component-scoped token redefinitions (sel{--yt-endpoint-color:#fff}) -> invert per selector
         //   3. direct literal text color (sel{color:#fff})        -> invert per selector
         // (2) and (3) only fire for light-grey literals, so colored text/brand is never touched.
+        //
+        // Hashed-variable bundles: YT A/B-serves a CSS build that compiles colour LITERALS into
+        // hashed root variables — `:root{--t7f4f…:rgba(255,255,255,.1)}` plus
+        // `button.x{background:var(--t7f4f…)}`. Two things then hide the literal from (3):
+        // the value is a var(), and CSSOM reports every longhand of a var()-bearing shorthand
+        // as "" (pending substitution). On that bundle ~85% of selector fixes silently vanished
+        // (the sort pill, menus), at random per page load. So resolve hashed vars back to their
+        // literals, and read a blank longhand's colour from its shorthand — then the SAME
+        // per-property rules below apply, exactly as on the literal bundle. Hashed vars hold
+        // literals only; token-valued ones (var(--yt…)) already cascade via (1).
+        const HASHED_NAME_RE = /^--t[0-9a-fA-F]{6,}$/;
+        const COLOR_RE_G = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/g;
+        const SHORTHAND_OF = {
+            'background-color': ['background'],
+            'background-image': ['background'],
+            'border-top-color': ['border-top', 'border-color', 'border'],
+            'border-right-color': ['border-right', 'border-color', 'border'],
+            'border-bottom-color': ['border-bottom', 'border-color', 'border'],
+            'border-left-color': ['border-left', 'border-color', 'border'],
+            'outline-color': ['outline']
+        };
+        function collectHashedVars(sheets) {
+            const vars = {};
+            for (const rules of sheets) for (const rule of rules) {
+                if (rule.selectorText !== ':root' || !rule.style) continue;
+                for (const prop of rule.style) {
+                    if (!HASHED_NAME_RE.test(prop)) continue;
+                    const v = rule.style.getPropertyValue(prop).trim();
+                    if (v && v !== 'initial' && v.indexOf('var(') < 0) vars[prop] = v;
+                }
+            }
+            return vars;
+        }
+        // CSS values are parsed here as strings, so every walk below is paren- AND quote-aware:
+        // a `)` or `#111` inside url("…") or a quoted fallback is data, not syntax.
+        function closeParen(v, open) {            // index of the ')' matching v[open] === '('
+            let depth = 0, q = '';
+            for (let j = open; j < v.length; j++) {
+                const ch = v[j];
+                if (q) { if (ch === '\\') j++; else if (ch === q) q = ''; continue; }
+                if (ch === '"' || ch === "'") q = ch;
+                else if (ch === '(') depth++;
+                else if (ch === ')' && --depth === 0) return j;
+            }
+            return -1;
+        }
+        // Replace each top-level `name(…)` group with fn(inner). Unbalanced input is left as-is.
+        function mapFns(v, name, fn) {
+            const lower = v.toLowerCase(), key = name + '(';
+            let out = '', i = 0;
+            for (;;) {
+                const at = lower.indexOf(key, i);
+                if (at < 0) return out + v.slice(i);
+                const end = closeParen(v, at + name.length);
+                if (end < 0) return out + v.slice(i);
+                out += v.slice(i, at) + fn(v.slice(at + key.length, end));
+                i = end + 1;
+            }
+        }
+        // Split on a separator (',' or ' ') at paren/quote depth 0, dropping empty parts.
+        function splitTop(v, sep) {
+            const parts = []; let depth = 0, q = '', cur = '';
+            for (let j = 0; j < v.length; j++) {
+                const ch = v[j];
+                if (q) { cur += ch; if (ch === '\\') cur += v[++j] || ''; else if (ch === q) q = ''; continue; }
+                if (ch === '"' || ch === "'") q = ch;
+                else if (ch === '(') depth++;
+                else if (ch === ')') depth--;
+                if (depth === 0 && (sep === ' ' ? /\s/.test(ch) : ch === sep)) { if (cur.trim()) parts.push(cur.trim()); cur = ''; }
+                else cur += ch;
+            }
+            if (cur.trim()) parts.push(cur.trim());
+            return parts;
+        }
+        function resolveHashed(v, vars) {
+            if (v.indexOf('--t') < 0) return v;
+            return mapFns(v, 'var', (inner) => {
+                const m = inner.match(/^\s*(--t[0-9a-fA-F]{6,})\s*(?:,|$)/);
+                return m && vars[m[1]] ? vars[m[1]] : 'var(' + inner + ')';
+            });
+        }
+        function stripVars(v) { return mapFns(v, 'var', () => ''); }
+        // border-color takes 1-4 per-side values (top right bottom left, CSS box order).
+        function sideValue(parts, prop) {
+            const n = parts.length, side = prop.split('-')[1];
+            const i = side === 'top' ? 0 : side === 'right' ? (n > 1 ? 1 : 0)
+                : side === 'bottom' ? (n > 2 ? 2 : 0) : (n > 3 ? 3 : n > 1 ? 1 : 0);
+            return parts[i] || '';
+        }
+        // Expand a fully literal shorthand with the browser's own parser: a detached
+        // declaration yields exactly the longhands CSSOM reports for the same rule in the
+        // literal bundle. Cached per distinct shorthand (live hashed bundle: ~90 strings,
+        // hundreds of lookups per scan).
+        let scratchDecl = null; const expandCache = {};
+        function expandShorthand(sh, value) {
+            const key = sh + '\n' + value;
+            let lh = expandCache[key];
+            if (!lh) {
+                if (!scratchDecl) scratchDecl = document.createElement('div').style;   // detached: parse only
+                scratchDecl.cssText = '';
+                scratchDecl.setProperty(sh, value);
+                lh = {};
+                for (const p of scratchDecl) lh[p] = scratchDecl.getPropertyValue(p).trim();
+                expandCache[key] = lh;
+            }
+            return lh;
+        }
+        function declValue(style, prop, vars) {
+            const v = style.getPropertyValue(prop).trim();
+            if (v || !SHORTHAND_OF[prop]) return resolveHashed(v, vars);
+            for (const sh of SHORTHAND_OF[prop]) {
+                const raw = style.getPropertyValue(sh).trim();
+                if (!raw) continue;
+                let s = resolveHashed(raw, vars);
+                // Only hashed vars were in it: it is now the literal bundle's rule, so read the
+                // longhand the way that bundle's CSSOM would. String-reading can't get there for
+                // gradients (live: 11 rules like the gen-AI button's
+                // `background:linear-gradient(90deg,var(--t…) 0,var(--t…) 20%,…)` lost their
+                // inversion on the hashed bundle only). A shorthand the parser rejects (or
+                // leaves this longhand blank) falls through to the string read below.
+                if (s.indexOf('var(') < 0) {
+                    const lh = expandShorthand(sh, s);
+                    if (lh[prop]) return lh[prop];
+                }
+                // A theme-token var() remains: that bundle's CSSOM would report "" too, and a
+                // gradient can't be rebuilt from a string with a hole in it.
+                if (prop === 'background-image') return '';
+                // Narrow to the part that actually holds THIS property's colour before reading
+                // it: a multi-layer background keeps its colour in the FINAL layer only, and a
+                // per-side border-color holds one value per side (`#fff var(--red)` is a white
+                // top/bottom and a token-red left/right — not four white sides).
+                if (sh === 'background') s = splitTop(s, ',').pop() || '';
+                else if (sh === 'border-color') s = sideValue(splitTop(s, ' '), prop);
+                // Drop any var() still unresolved (a theme token, often with a literal FALLBACK:
+                // `border:1px solid var(--paper-x, #bdbdbd)`). That colour comes from the token
+                // cascade; lifting the fallback would pin it !important over the token. Literal
+                // parts outside var() (`var(--w) solid #fff`) still recover. url(…) is dropped
+                // too: `icons.svg#111` is a fragment, not a colour.
+                s = mapFns(stripVars(s), 'url', () => '');
+                if (hasGradient(s)) return '';            // a gradient background isn't a flat colour
+                const m = s.match(COLOR_RE_G);
+                return m && m.length === 1 ? m[0] : '';   // ambiguous → leave it to the cascade
+            }
+            return '';
+        }
         function scan() {
             const tokens = {};
             const selFixes = {};   // scoped selector -> ["prop: inverted", ...]
+            const sheets = [];
+            for (const sheet of document.styleSheets) {
+                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                try { if (sheet.cssRules) sheets.push(sheet.cssRules); } catch (e) { /* cross-origin */ }
+            }
+            const hashed = collectHashedVars(sheets);
             for (const sheet of document.styleSheets) {
                 // Never scan our OWN output sheet. Its rules are already scoped +
                 // inverted; re-scanning re-scopes them (a new html[...] prefix → a new
@@ -608,14 +771,14 @@ enum LightThemeEngine {
                         // Whole YouTube token universe: --ytmusic-*, --yt-endpoint-*,
                         // --yt-sys-color-*, --yt-spec-*. Links etc. live in --yt-*.
                         if (!isThemeToken(prop) || prop in tokens) continue;
-                        const val = rule.style.getPropertyValue(prop).trim();
+                        const val = resolveHashed(rule.style.getPropertyValue(prop).trim(), hashed);
                         // Concrete colors AND gradient-valued tokens (overlay/immersive gradients).
                         if (toRGB(val) || (hasGradient(val) && hasColor(val))) tokens[prop] = val;
                     }
                     if (!rule.selectorText) continue;
                     const decls = [];
                     for (const prop of rule.style) {
-                        const v = rule.style.getPropertyValue(prop).trim();
+                        const v = declValue(rule.style, prop, hashed);
                         if (!v) continue;
                         const c = toRGB(v);
                         if (prop === 'background-image') {
@@ -686,16 +849,21 @@ enum LightThemeEngine {
         }
 
         let styleEl = null;
-        let knownTokens = 0, knownSel = 0;
+        let knownTokens = 0, knownSel = 0, knownDecls = 0;
         function build() {
             const found = scan();
             const names = Object.keys(found.tokens);
             const selN = Object.keys(found.selFixes).length;
-            // Rebuild when EITHER tokens or per-selector fixes grow. Menus/dialogs load
-            // their (dark) CSS lazily on first open — that adds selector rules, not new
+            let declN = 0;
+            for (const k in found.selFixes) declN += found.selFixes[k].length;
+            // Rebuild when tokens, per-selector fixes, OR their declarations grow. Menus/dialogs
+            // load their (dark) CSS lazily on first open — that adds selector rules, not new
             // tokens, so gating on token count alone left those popups un-inverted (black).
-            if (names.length <= knownTokens && selN <= knownSel) return false;
-            knownTokens = names.length; knownSel = selN;
+            // And a hashed :root var defined AFTER a rule that uses it adds a declaration to a
+            // selector already counted (its border fixed, its var() background just resolved),
+            // so counting selectors alone would skip that rebuild and leave the fill dark.
+            if (names.length <= knownTokens && selN <= knownSel && declN <= knownDecls) return false;
+            knownTokens = names.length; knownSel = selN; knownDecls = declN;
 
             // 1. inverted design tokens (cascades through the whole UI). Single colors
             //    flip via invert(); gradient-valued tokens flip each stop in place.

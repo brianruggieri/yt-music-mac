@@ -28,8 +28,21 @@ concurrency:
 
 jobs:
   gate:
+    # One leg per colour scheme on its own runner (same reasoning as the canary): each 3-vCPU
+    # macOS runner gets one Playwright worker regardless, so the split halves wall time without
+    # adding per-machine load — load is what produces partial-render screenshot flakes.
+    # Each leg also runs one of YouTube's two CSS A/B arms (vendored in
+    # harness/fixtures/yt-static/): `literal` colours or `hashed` var(--t…) variables the engine
+    # must resolve. Both arms are gated against the same baselines. The local pre-push hook
+    # runs the literal arm only, so this is where the hashed arm gets gated.
+    strategy:
+      fail-fast: false
+      matrix:
+        css_arm: [literal, hashed]
+        project: [light, dark]
+    name: gate (${{ matrix.css_arm }}, ${{ matrix.project }})
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: harness
@@ -43,13 +56,18 @@ jobs:
       - run: npm ci
       - name: Install WebKit
         run: npx playwright install webkit
+      # `npm test` (not bare npx) so the run gets the script's NODE_OPTIONS: fixture mode
+      # re-fetches YT's document via route.fetch, and from Actions IPs YT's response headers
+      # overflow Node's default 16KB cap ("Parse Error: Header overflow", red since 2026-10-29).
       - name: Run deterministic fixture suite
-        run: npx playwright test
+        run: npm test -- --project ${{ matrix.project }}
+        env:
+          YTM_CSS_ARM: ${{ matrix.css_arm }}
         # No YTM_AUTH (fixtures self-populate logged-out) and no YTM_LIVE (fixture mode).
       - name: Upload report on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.css_arm }}-${{ matrix.project }}
           path: harness/playwright-report/
           retention-days: 14

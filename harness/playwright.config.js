@@ -13,7 +13,7 @@ export default defineConfig({
   // ambiguous (a local-engine failure looks identical to a YT redesign in the run list). They
   // stay fully covered by the deterministic fixture gate, which runs them on every push.
   testIgnore: process.env.YTM_LIVE
-    ? ['**/theme-transition.spec.js', '**/fs-controls-util.spec.js']
+    ? ['**/theme-transition.spec.js', '**/fs-controls-util.spec.js', '**/scrub.spec.js', '**/fixture-guard.spec.js']
     : [],
   timeout: 90_000,
   expect: { timeout: 15_000 },
@@ -26,9 +26,10 @@ export default defineConfig({
   use: {
     ...devices['Desktop Safari'],          // WebKit
     viewport: { width: 1280, height: 800 },
-    // A logged-in session (see `npm run auth`) unlocks Home/Library personalization.
-    // Without it, Explore/Search still render and are worth testing.
-    storageState: process.env.YTM_AUTH || undefined,
+    // A logged-in session (see `npm run auth`) unlocks Home/Library personalization in LIVE
+    // runs. Fixture runs never load it: they fake the logged-in UI themselves, and real
+    // session cookies would only trip the fixture guard's visitor-cookie check.
+    storageState: (process.env.YTM_LIVE && process.env.YTM_AUTH) || undefined,
     // Stabilize screenshots: stop YT's animations/transitions.
     launchOptions: {},
   },
