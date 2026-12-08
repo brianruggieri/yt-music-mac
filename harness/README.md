@@ -109,7 +109,7 @@ vendored, why the shell is pinned, and how to refresh it.
 
 ```bash
 npm test                         # literal arm (default; what the pre-push hook runs)
-YTM_CSS_ARM=hashed npm test      # hashed arm, gated against the SAME baselines
+YTM_CSS_ARM=hashed npm test      # hashed arm, gated against the SAME baselines (CI runs both)
 ```
 
 Both arms share one baseline set. If an arm diverges, suspect the engine before forking
@@ -138,9 +138,12 @@ post-merge backstop on `main` + a manual `workflow_dispatch`. The live canary
 census (`fixtures/yt-static/census.mjs`) that warns when YouTube serves a CSS build we
 haven't vendored, and it tags every live test with the `yt-css-arm` it loaded.
 
-The hook gates the **literal** arm only, to keep pushes fast. Run
-`YTM_CSS_ARM=hashed npm test` before pushing engine changes that touch variable
-resolution.
+The hook runs plain `npm test`, so it gates the **literal** arm only, to keep pushes fast.
+`light-theme-gate.yml` runs both: its matrix is `css_arm` [literal, hashed] × `project`
+[light, dark], four legs with fail-fast off, and each leg's failure report is uploaded as
+`playwright-report-<arm>-<project>`. Run `YTM_CSS_ARM=hashed npm test` locally before
+pushing engine changes that touch variable resolution, rather than waiting for the
+post-merge run.
 
 ## What it gates
 
