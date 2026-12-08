@@ -117,6 +117,9 @@ for (const ix of INTERACTIONS) {
     try {
       await ix.open(page);
     } catch (e) {
+      // Fixtures make every opener deterministic, so a failure there is a real break: fail.
+      // Live content rotates and can legitimately lack an opener target: skip.
+      if (!process.env.YTM_LIVE) throw e;
       console.log(`\n⏭ modal:${ix.name} could not open → ${e.message.split('\n')[0]}`);
       test.skip(true, `could not open ${ix.name}: ${e.message}`);
     }
