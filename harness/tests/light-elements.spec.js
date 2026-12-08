@@ -93,3 +93,47 @@ for (const screen of ['search', 'self-mix']) {
     }
   });
 }
+
+// Player bar on the open player page (Dec 2026): YT used to restyle the bar to the page colour
+// there; it now keeps the raised #212121 bar (brand-background-solid) on every screen in dark.
+// Light mirrors that as the same #dedede band it shows everywhere else, a deliberate choice
+// (re-pinning the page colour only here left a mismatched strip and broke consistency). Lock
+// that in, and gate what matters on that band: every transport/action icon stays ≥ 3:1
+// (WCAG 1.4.11 non-text contrast).
+for (const name of ['player-video', 'player-visualizer']) {
+  test(`${name}: player bar keeps the app-wide bar surface and readable controls`, async ({ page }, info) => {
+    test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+    const { INTERACTIONS } = await import('../screens.js');
+    const ix = INTERACTIONS.find((i) => i.name === name);
+    await page.goto(BASE + ix.path, { waitUntil: 'commit' });
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-ytm-mode') === 'light', null, { timeout: 20_000 });
+    await page.waitForSelector('ytmusic-player-bar', { state: 'attached', timeout: 20_000 });
+    await ix.open(page);
+    await page.waitForTimeout(1500);
+    const r = await page.evaluate(() => {
+      const bar = document.querySelector('ytmusic-player-bar');
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--ytmusic-brand-background-solid)';
+      document.body.appendChild(probe);
+      const surface = getComputedStyle(probe).color;
+      probe.remove();
+      const bg = getComputedStyle(bar).backgroundColor;
+      const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+      const L = (s) => { const [r, g, b] = s.match(/[\d.]+/g).map(Number); return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b); };
+      const cr = (a, b) => { const x = L(a), y = L(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+      // Every visible icon glyph in the bar (transport, like/dislike, menu, volume, repeat, …).
+      const icons = [...bar.querySelectorAll('svg')]
+        .filter((e) => { const b = e.getBoundingClientRect(); const cs = getComputedStyle(e); return b.width >= 12 && b.height >= 12 && b.width <= 48 && cs.visibility !== 'hidden' && cs.display !== 'none' && e.closest('[hidden]') === null; })
+        .map((e) => {
+          const f = getComputedStyle(e.querySelector('path') || e).fill;
+          const col = f && f.startsWith('rgb') ? f : getComputedStyle(e).color;
+          const btn = e.closest('[aria-label], [title], [id]');
+          return { label: btn ? (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.id) : '?', col, ratio: Math.round(cr(col, bg) * 100) / 100 };
+        });
+      return { bg, surface, icons };
+    });
+    expect(r.bg, 'player bar surface').toBe(r.surface);
+    expect(r.icons.length, `player bar controls found: ${JSON.stringify(r.icons)}`).toBeGreaterThan(5);
+    expect(r.icons.filter((i) => i.ratio < 3), 'player bar controls below 3:1').toEqual([]);
+  });
+}
