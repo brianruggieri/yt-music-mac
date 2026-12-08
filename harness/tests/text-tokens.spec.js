@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
-import { installFixture } from '../fixtures/fixture.mjs';
+import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
 
@@ -15,9 +15,13 @@ const ENGINE = loadEngineScript();
 const TEXT_TOKENS = ['--ytmusic-overlay-text-secondary', '--yt-sys-color-baseline--overlay-text-secondary'];
 
 test.beforeEach(async ({ page, context }) => {
+  annotateArm(page, test.info());
   if (!process.env.YTM_LIVE) await installFixture(context);
   await page.addInitScript({ content: ENGINE });
 });
+// Fail (not skip, not pass) when fixture mode refused a request or the page booted some
+// other screen than the one requested.
+test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 test('secondary-text tokens keep their alpha (not film-damped)', async ({ page }, info) => {
   test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');

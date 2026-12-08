@@ -47,12 +47,14 @@ the session you already have in your normal browser:
    ```bash
    npm run import-cookies cookies.json     # writes auth.json (prints "logged-in signal: true")
    export YTM_AUTH=./auth.json
-   npm test
+   YTM_LIVE=1 npm test
    ```
 
-`auth.json` and `cookies.json` are gitignored — never commit them.
+`auth.json` and `cookies.json` are gitignored — never commit them. `YTM_AUTH` only applies
+to live runs (`YTM_LIVE=1`); fixture runs ignore it, because they render a fake logged-in
+user (Alex Rivera) and must not hold real session cookies.
 
-Without any auth, Explore/Search/Moods still render and are audited; the modal tests skip.
+In live runs without auth, Explore/Search/Moods still render and are audited; the modal tests skip. (Fixture runs need no auth, and a modal whose opener fails there is a test failure.)
 
 ### Using a throwaway account for the CI canary
 
@@ -99,6 +101,26 @@ npm run update                 # accept new/changed screenshots as baselines
 npm run report                 # open the HTML report (screenshots + diffs + logs)
 ```
 
+### CSS arms (`YTM_CSS_ARM`)
+
+YouTube A/B-serves its stylesheet in two arms: **literal** (plain colours) and
+**hashed** (`var(--t<hex>)` variables the engine has to resolve). Fixture mode serves a
+vendored copy of the page shell and CSS for one arm, so captures stay identical across
+runs. See [`fixtures/yt-static/README.md`](fixtures/yt-static/README.md) for what is
+vendored, why the shell is pinned, and how to refresh it.
+
+```bash
+npm test                         # literal arm (default; what the pre-push hook runs)
+YTM_CSS_ARM=hashed npm test      # hashed arm, gated against the SAME baselines (CI runs both)
+```
+
+Both arms share one baseline set. If an arm diverges, suspect the engine before forking
+the snapshots. Fixture runs still fetch YouTube's JS bundles and fonts, so they need
+network; the document itself is never fetched (its `INITIAL_ENDPOINT` is derived from the
+URL, and an unmapped URL fails the test). Long runs on a laptop should
+be wrapped in `caffeinate -ims` so macOS maintenance sleep can't stall them into 90s
+timeouts.
+
 First run creates baselines (no diff to compare against yet). Commit the baselines in
 `snapshots/` so future runs catch regressions — including any future YT redesign that
 breaks our theme.
@@ -115,7 +137,18 @@ Then every `git push` that touches `LightThemeEngine.swift`, `YouTubeMusicWebVie
 or `harness/**` runs `npm test` first and blocks the push on failure (skip a single push with
 `git push --no-verify`). The GitHub workflow (`light-theme-gate.yml`) is kept only as a
 post-merge backstop on `main` + a manual `workflow_dispatch`. The live canary
-(`light-theme-canary.yml`) still runs weekly against real YouTube.
+(`light-theme-canary.yml`) still runs weekly against real YouTube. It also runs a CSS-arm
+census (`fixtures/yt-static/census.mjs`) that warns when YouTube serves a CSS build
+**signature** not in `known-arms.json` (arm, hashed variables, medium-button height) and
+notes a new `am=` module mask. A new `rs=` alone (every deploy) is not reported. It also tags
+every live test with the `yt-css-arm` it loaded.
+
+The hook runs plain `npm test`, so it gates the **literal** arm only, to keep pushes fast.
+`light-theme-gate.yml` runs both: its matrix is `css_arm` [literal, hashed] × `project`
+[light, dark], four legs with fail-fast off, and each leg's failure report is uploaded as
+`playwright-report-<arm>-<project>`. Run `YTM_CSS_ARM=hashed npm test` locally before
+pushing engine changes that touch variable resolution, rather than waiting for the
+post-merge run.
 
 ## What it gates
 
