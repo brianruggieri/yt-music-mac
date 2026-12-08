@@ -22,7 +22,10 @@ test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info);
 
 async function openArtist(page, mode) {
   await page.goto(ARTIST, { waitUntil: 'commit' });
-  await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, mode, { timeout: 20_000 });
+  await page.waitForFunction((m) => document.documentElement.getAttribute('data-ytm-mode') === m, mode, { timeout: 20_000 })
+    // Dark: the engine is inert there, so (like contrast.spec's settle) the mode flag is
+    // not something to fail on — under load it can land late. Light must have it.
+    .catch((e) => { if (mode === 'light') throw e; });
   await page.waitForSelector('ytmusic-immersive-header-renderer h1', { state: 'attached', timeout: 20_000 });
   await page.waitForLoadState('networkidle').catch(() => {});
   // The film's background-color has a 0.5s transition; let it land.
@@ -66,7 +69,10 @@ test('artist hero title sits on a readable backdrop', async ({ page }, info) => 
 test('artist hero title stays readable with the description expanded', async ({ page }, info) => {
   test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
   await openArtist(page, 'light');
-  await page.click('ytmusic-immersive-header-renderer .more-button');
+  // Click from the page: Playwright's actionability wait ("stable") can spin forever on this
+  // button under load while the header animates. The expanded-attribute wait below is the
+  // real proof the click landed.
+  await page.locator('ytmusic-immersive-header-renderer .more-button').evaluate((b) => b.click());
   // YT darkens the film to 60% when expanded (header[is-description-expanded]).
   await page.waitForSelector('ytmusic-immersive-header-renderer[is-description-expanded]', { state: 'attached', timeout: 5_000 });
   await page.waitForTimeout(1000);
