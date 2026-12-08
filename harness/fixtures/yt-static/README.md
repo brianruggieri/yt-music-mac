@@ -31,22 +31,30 @@ live.
 committed shells in place) removes everything machine-, visitor- or session-specific:
 
 - **Blanked:** the request's IP address (`remoteHost`), visitor identifiers
-  (`VISITOR_DATA`, `visitorData`, `DATASYNC_ID`, `datasyncId`), `XSRF_TOKEN`, per-visitor
+  (`VISITOR_DATA`, `visitorData`, `DATASYNC_ID`, `datasyncId`), session tokens (`XSRF_TOKEN`,
+  `ID_TOKEN`, `SESSION_INDEX`, `DELEGATED_SESSION_ID`), account fields (`email`, `accountName`,
+  `channelId`, `CHANNEL_ID`, `LOGGED_IN_USER`), per-visitor
   experiment/rollout IDs (`deviceExperimentId`, `rolloutToken`, `appInstallData`),
   per-load logging IDs (`EVENT_ID`, `clickTrackingParams`), the per-load config-cache
   blobs (`SERIALIZED_CLIENT_CONFIG_DATA`, `SERIALIZED_COLD_HASH_DATA`,
   `SERIALIZED_HOT_HASH_DATA`, `configData`), and the `ytAtN({'T': …})` attestation token.
 - **Rewritten:** the CSP nonces (random per response) are replaced with one fixed value, so
-  nonce'd tags still match each other.
+  nonce'd tags still match each other. YouTube's public web-client API key
+  (`INNERTUBE_API_KEY` / `innertubeApiKey`, an `AIza…` Google key shape) is replaced with
+  `FIXTURE_INNERTUBE_KEY`; fixture mode serves the youtubei calls it needs locally.
 - **Dropped:** the server-rendered initial data, which is YouTube's logged-out home and
   guide; fixture mode discards it anyway.
 - **Kept on purpose:** `serializedExperimentIds` and the experiment flags, because they
   decide the arm and the layout, and `TIME_CREATED_MS`, which is a capture timestamp, not an
   identifier.
 
-`assertScrubbed()` refuses to accept a shell that still holds a value for any blanked field,
-an attestation token, a foreign nonce, or anything matching an IPv4 or IPv6 address. The
-shells are logged-out captures, so they hold no account data.
+Key matching tolerates whitespace around the colon and the escaped JSON-in-a-string form.
+`assertScrubbed()` refuses a shell that still holds a value for any blanked field, an
+attestation token (any quoting), a foreign nonce, server-rendered initial data (pushed or
+inline), an IPv4 or IPv6 (full or compressed) address, an email address, or a secret shape
+(`AIza…` Google key, `ya29.` OAuth token, `AKIA…` AWS key, PEM block).
+`tests/scrub.spec.js` feeds both functions adversarial inputs. The shells are logged-out
+captures, so they hold no account data.
 
 ```bash
 node fixtures/yt-static/scrub.mjs fixtures/yt-static/shell-*.html   # re-scrub in place
@@ -87,12 +95,20 @@ treat that as an engine bug before forking the snapshots.
 ## Census (live canary)
 
 `node fixtures/yt-static/census.mjs [samples]` makes cold loads of music.youtube.com
-and prints the arm shares, the builds and the player hashes. In Actions it raises a
+within a time budget (`CENSUS_BUDGET_S`, default 360 s, under the job's 10 min) and
+always prints the arm shares, the builds and the player hashes. In Actions it raises a
 `::warning` for:
 
-- a build signature not in `known-arms.json`
-- a load in neither arm
-- one arm reaching 100% of loads, which suggests the experiment ended
+- a build **signature** (arm + hashed variables + medium-button height) not in
+  `known-arms.json`. It detects structural changes of that kind, not every new deploy: a
+  new `rs=` or `am=` with a known signature is only a `::notice`
+- a load in neither arm, or in both
+- one arm reaching 100% of at least 15 successful loads, which suggests the experiment ended
+- incomplete coverage (failed loads, or the budget running out), reported separately
+
+Rows with `"vendored": null` are the 40px-button builds (about 12% of loads). They are
+listed so the census doesn't warn on them every week; the summary marks them
+`known, not vendored`. The gate pins the 36px builds.
 
 `known-arms.json` keys builds on arm plus structural signature (hashed variables
 yes/no, button px), not on `rs=`, because `rs=` changes with every deploy. The weekly
@@ -108,7 +124,9 @@ as unstyled or missing elements, or a shell whose JS URL 404s.
 1. Run `node fixtures/yt-static/refresh.mjs` for both arms, or add `literal`/`hashed`
    for one. For each arm it waits for a cold load that is in that arm, links that arm's
    `am=` from `known-arms.json`, and carries none of the layout experiments in
-   `AVOID_EXPERIMENTS`. Then it scrubs and writes the shell and downloads the CSS.
+   `AVOID_EXPERIMENTS`. It scrubs the shell and downloads the CSS (must be `text/css`,
+   above a size floor and carrying a known selector) before writing anything, then writes
+   the arm's files together via temp-file renames.
 2. If YouTube has moved the base `am=`, update `known-arms.json` first. Use the census
    output to find the new value.
 3. Update the capture date and URLs above.
