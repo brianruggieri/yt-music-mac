@@ -143,3 +143,86 @@ test('a surface noun after the text role is still damped as a film', async ({ pa
   const alpha = +(await read()).match(/([\d.]+)\)$/)[1];
   expect(alpha, 'film tokens are alpha-damped').toBeLessThan(0.5);
 });
+
+// ---- Gap 3: gradients behind hashed vars (PR #45 follow-up). On the hashed bundle a gradient
+// background is `background:linear-gradient(90deg,var(--t…) 0,var(--t…) 20%,…)`, so every
+// longhand reads "" and the scanner used to emit no background-image at all — 11 live rules
+// stayed dark (gen-AI buttons, lockup scrims). The same string-read painted all four sides of
+// a hashed CSS triangle (`border-color:var(--t…) transparent transparent transparent`).
+// Each case injects a hashed probe AND its literal twin (the same rule with the literal spelled
+// out, which is what the literal bundle ships) and asserts the engine treats them alike. The
+// twin is first checked to have been inverted, so "equal to the twin" cannot pass on a page
+// the engine hasn't rebuilt yet.
+async function injectTwins(page, css, classes) {
+  await page.goto('https://music.youtube.com/', { waitUntil: 'commit' });
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-ytm-mode') === 'light', null, { timeout: 20_000 });
+  await page.waitForLoadState('domcontentloaded');
+  await page.evaluate(([c, ks]) => {
+    const st = document.createElement('style');
+    st.textContent = c;
+    document.head.appendChild(st);
+    for (const k of ks) {
+      const el = document.createElement('div');
+      el.className = k;
+      document.body.appendChild(el);
+    }
+  }, [css, classes]);
+  return (cls, prop) => page.evaluate(([k, p]) => getComputedStyle(document.querySelector('.' + k))[p], [cls, prop]);
+}
+const BOX = 'width:40px;height:20px';
+// A real, inverted gradient: 'none' (the engine or YT dropped the image) or a gradient still
+// carrying its dark stops must not count, or two equal 'none's would pass the twin check.
+const invertedGradient = (v) => {
+  const stops = v.match(/rgba?\(\s*\d+,\s*\d+,\s*\d+/g) || [];
+  return v.includes('gradient(') && stops.length > 0
+    && stops.every((st) => Math.min(...st.match(/\d+/g).map(Number)) >= 128);
+};
+
+test('hashed gradient with a hashed trailing fill matches its literal twin', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  const css = await injectTwins(page, ':root{--t00000000000003a1:#111111}'
+    + ` .ytm-g3a-hashed{background:linear-gradient(#111,#333),var(--t00000000000003a1);${BOX}}`
+    + ` .ytm-g3a-literal{background:linear-gradient(#111,#333),#111111;${BOX}}`, ['ytm-g3a-hashed', 'ytm-g3a-literal']);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3a-literal', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3a-hashed', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => css('ytm-g3a-hashed', 'backgroundImage'), { timeout: 10_000 }).toBe(await css('ytm-g3a-literal', 'backgroundImage'));
+  expect(await css('ytm-g3a-hashed', 'backgroundColor')).toBe(await css('ytm-g3a-literal', 'backgroundColor'));
+});
+
+test('hashed gradient colour stops match their literal twin (the live shape)', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  const css = await injectTwins(page, ':root{--t00000000000003b1:#111111;--t00000000000003b2:#333333;--t00000000000003b3:#222222}'
+    + ` .ytm-g3b-hashed{background:linear-gradient(90deg,var(--t00000000000003b1) 0,var(--t00000000000003b2) 20%,var(--t00000000000003b3) 100%);${BOX}}`
+    + ` .ytm-g3b-literal{background:linear-gradient(90deg,#111111 0,#333333 20%,#222222 100%);${BOX}}`, ['ytm-g3b-hashed', 'ytm-g3b-literal']);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3b-literal', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(async () => invertedGradient(await css('ytm-g3b-hashed', 'backgroundImage')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => css('ytm-g3b-hashed', 'backgroundImage'), { timeout: 10_000 }).toBe(await css('ytm-g3b-literal', 'backgroundImage'));
+});
+
+// Already right since 939c20c (per-side string read); kept so the expansion path can't regress it.
+test('hashed per-side border-color triangle matches its literal twin', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  const css = await injectTwins(page, ':root{--t00000000000003c1:#dddddd}'
+    + ` .ytm-g3c-hashed{border-style:solid;border-width:4px;border-color:var(--t00000000000003c1) transparent transparent transparent;${BOX}}`
+    + ` .ytm-g3c-literal{border-style:solid;border-width:4px;border-color:#dddddd transparent transparent transparent;${BOX}}`, ['ytm-g3c-hashed', 'ytm-g3c-literal']);
+  await expect.poll(async () => dark(await css('ytm-g3c-literal', 'borderTopColor')), { timeout: 10_000 }).toBe(true);
+  await expect.poll(async () => dark(await css('ytm-g3c-hashed', 'borderTopColor')), { timeout: 10_000 }).toBe(true);
+  for (const side of ['borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor']) {
+    expect(await css('ytm-g3c-hashed', side), side).toBe(await css('ytm-g3c-literal', side));
+  }
+  expect(await css('ytm-g3c-hashed', 'borderRightColor')).toBe('rgba(0, 0, 0, 0)');
+});
+
+test('a gradient shorthand with a residual theme-token var() emits no fix', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  const css = await injectTwins(page,
+    `.ytm-g3g-token{background:linear-gradient(#111,#333),var(--ytmusic-probe-does-not-exist,#222);${BOX}}`
+    + ` .ytm-g3g-positive{background:linear-gradient(#111,#333);${BOX}}`, ['ytm-g3g-token', 'ytm-g3g-positive']);
+  // Wait for a positive probe from the SAME injection to land in the emitted sheet, so "no rule"
+  // below is a real negative, not a sheet the engine hasn't rebuilt yet.
+  await expect.poll(() => page.evaluate(() => (document.getElementById('ytm-light-theme') || {}).textContent?.includes('ytm-g3g-positive') || false),
+    { timeout: 10_000 }).toBe(true);
+  const own = await page.evaluate(() => document.getElementById('ytm-light-theme').textContent);
+  expect(own).not.toContain('ytm-g3g-token');
+  expect(await css('ytm-g3g-token', 'backgroundImage')).toContain('linear-gradient(rgb(17, 17, 17), rgb(51, 51, 51))');
+});
