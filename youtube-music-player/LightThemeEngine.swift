@@ -614,6 +614,7 @@ enum LightThemeEngine {
         const COLOR_RE_G = /#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/g;
         const SHORTHAND_OF = {
             'background-color': ['background'],
+            'background-image': ['background'],
             'border-top-color': ['border-top', 'border-color', 'border'],
             'border-right-color': ['border-right', 'border-color', 'border'],
             'border-bottom-color': ['border-bottom', 'border-color', 'border'],
@@ -688,6 +689,24 @@ enum LightThemeEngine {
                 : side === 'bottom' ? (n > 2 ? 2 : 0) : (n > 3 ? 3 : n > 1 ? 1 : 0);
             return parts[i] || '';
         }
+        // Expand a fully literal shorthand with the browser's own parser: a detached
+        // declaration yields exactly the longhands CSSOM reports for the same rule in the
+        // literal bundle. Cached per distinct shorthand (live hashed bundle: ~90 strings,
+        // hundreds of lookups per scan).
+        let scratchDecl = null; const expandCache = {};
+        function expandShorthand(sh, value) {
+            const key = sh + '\n' + value;
+            let lh = expandCache[key];
+            if (!lh) {
+                if (!scratchDecl) scratchDecl = document.createElement('div').style;   // detached: parse only
+                scratchDecl.cssText = '';
+                scratchDecl.setProperty(sh, value);
+                lh = {};
+                for (const p of scratchDecl) lh[p] = scratchDecl.getPropertyValue(p).trim();
+                expandCache[key] = lh;
+            }
+            return lh;
+        }
         function declValue(style, prop, vars) {
             const v = style.getPropertyValue(prop).trim();
             if (v || !SHORTHAND_OF[prop]) return resolveHashed(v, vars);
@@ -695,6 +714,19 @@ enum LightThemeEngine {
                 const raw = style.getPropertyValue(sh).trim();
                 if (!raw) continue;
                 let s = resolveHashed(raw, vars);
+                // Only hashed vars were in it: it is now the literal bundle's rule, so read the
+                // longhand the way that bundle's CSSOM would. String-reading can't get there for
+                // gradients (live: 11 rules like the gen-AI button's
+                // `background:linear-gradient(90deg,var(--t…) 0,var(--t…) 20%,…)` lost their
+                // inversion on the hashed bundle only). A shorthand the parser rejects (or
+                // leaves this longhand blank) falls through to the string read below.
+                if (s.indexOf('var(') < 0) {
+                    const lh = expandShorthand(sh, s);
+                    if (lh[prop]) return lh[prop];
+                }
+                // A theme-token var() remains: that bundle's CSSOM would report "" too, and a
+                // gradient can't be rebuilt from a string with a hole in it.
+                if (prop === 'background-image') return '';
                 // Narrow to the part that actually holds THIS property's colour before reading
                 // it: a multi-layer background keeps its colour in the FINAL layer only, and a
                 // per-side border-color holds one value per side (`#fff var(--red)` is a white
