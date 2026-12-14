@@ -6,6 +6,23 @@
 
     const MilkViz = window.MilkViz = window.MilkViz || {};
 
+    // YT Music sends `require-trusted-types-for 'script'`, and WKWebView enforces it (macOS 27+):
+    // a plain string assigned to innerHTML throws "This assignment requires a TrustedHTML".
+    // Every markup string this file writes is a constant of our own (icons, the seek track), so
+    // a pass-through policy is safe. Without Trusted Types support (older WebKit, which also
+    // never enforced the directive) the string is used as-is.
+    let _ttPolicy = null;
+    try {
+        if (window.trustedTypes && window.trustedTypes.createPolicy) {
+            _ttPolicy = window.trustedTypes.createPolicy('milkviz', { createHTML: function (s) { return s; } });
+        }
+    } catch (e) {
+        console.warn('MilkViz: Trusted Types policy unavailable', e);
+    }
+    function setHTML(el, html) {
+        el.innerHTML = _ttPolicy ? _ttPolicy.createHTML(html) : html;
+    }
+
     let ctx = null;
     let node = null;
     let analyser = null;
@@ -1058,7 +1075,7 @@
         const b = document.createElement('button');
         b.id = id; b.type = 'button';
         b.setAttribute('aria-label', label); b.title = label;
-        b.innerHTML = svg;
+        setHTML(b, svg);
         return b;
     }
 
@@ -1075,7 +1092,7 @@
         seek.setAttribute('role', 'slider'); seek.setAttribute('aria-label', 'Seek');
         seek.setAttribute('tabindex', '0');
         seek.setAttribute('aria-valuemin', '0');
-        seek.innerHTML = '<div id="milkviz-seek-played"></div><div id="milkviz-seek-knob"></div>';
+        setHTML(seek, '<div id="milkviz-seek-played"></div><div id="milkviz-seek-knob"></div>');
         seek.addEventListener('keydown', function (e) {
             if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
             e.preventDefault(); e.stopPropagation();
@@ -1263,7 +1280,7 @@
         const paused = !v || v.paused;
         if (paused !== _lastPaused) {
             _lastPaused = paused;
-            _barPlayBtn.innerHTML = paused ? ICON.play : ICON.pause;
+            setHTML(_barPlayBtn, paused ? ICON.play : ICON.pause);
         }
         _barPlayBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
         _barPlayBtn.setAttribute('aria-pressed', paused ? 'false' : 'true');
@@ -1271,7 +1288,7 @@
         const muted = !!(v && v.muted);
         if (muted !== _lastMuted) {
             _lastMuted = muted;
-            _barVolBtn.innerHTML = muted ? ICON.volMute : ICON.vol;
+            setHTML(_barVolBtn, muted ? ICON.volMute : ICON.vol);
         }
         _barVolBtn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
         _barVolBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
@@ -1470,7 +1487,7 @@
         btn.id = 'milkviz-fs-btn';
         btn.title = 'Enter fullscreen';
         btn.setAttribute('aria-label', 'Enter fullscreen');
-        btn.innerHTML = FS_ICON_SVG;
+        setHTML(btn, FS_ICON_SVG);
         btn.style.cssText =
             'position:absolute;top:14px;right:18px;width:28px;height:28px;' +
             'display:flex;align-items:center;justify-content:center;' +
