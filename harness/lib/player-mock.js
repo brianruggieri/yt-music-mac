@@ -27,6 +27,13 @@ const MEDIA = {
   'player-video': { src: uri('video/paper-lanterns.jpg'), mode: 'cover', seg: 'video' },
   'player-visualizer': { src: uri('viz-still.jpg'), mode: 'cover', seg: 'visualizer' },
 };
+// YouTube is swapping the bottom player bar: the old `ytmusic-player-bar` is being replaced by
+// `ytmusic-miniplayer`. Helpers and tests must work with whichever the page renders.
+export const PLAYER_BAR_SELECTOR = 'ytmusic-miniplayer, ytmusic-player-bar';
+export const PLAYER_TITLE_SELECTOR = 'ytmusic-miniplayer .ytmusicTrackInfoTitle, ytmusic-player-bar .content-info-wrapper .title';
+export const PLAYER_BAR_DESC = '`ytmusic-miniplayer` or `ytmusic-player-bar`';
+export const PLAYER_TITLE_DESC = '`ytmusic-miniplayer .ytmusicTrackInfoTitle` or `ytmusic-player-bar .content-info-wrapper .title`';
+
 export const PLAYER_STATES = Object.keys(MEDIA);
 
 // Seed the real visualizer script (+ its support flag) so the app's actual 3-way toggle injects.
@@ -45,10 +52,12 @@ export async function gotoPlayer(page, base) {
   // No .catch here: if /watch stops seeding playback (fixture / YT DOM change) the title
   // never populates — throw so the caller's skip/note path surfaces the broken fixture
   // instead of baselining an unseeded page.
-  await page.waitForFunction(() => {
-    const t = document.querySelector('ytmusic-player-bar .content-info-wrapper .title');
+  await page.waitForFunction((sel) => {
+    const t = document.querySelector(sel);
     return t && t.textContent.trim().length > 0;
-  }, { timeout: 15000 });
+  }, PLAYER_TITLE_SELECTOR, { timeout: 15000 }).catch((e) => {
+    throw new Error(`gotoPlayer: no populated now-playing title (${PLAYER_TITLE_DESC}): ${e.message.split('\n')[0]}`);
+  });
   await page.locator('ytmusic-player-page').first().waitFor({ state: 'visible', timeout: 8000 });
   await page.addStyleTag({
     content: `ytmusic-mealbar-promo-renderer, ytmusic-you-there-renderer, tp-yt-paper-toast,

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { loadEngineScript } from '../lib/engine.js';
 import { installFixture } from './fixture.mjs';
-import { gotoPlayer, injectPlayerMedia, PLAYER_STATES } from '../lib/player-mock.js';
+import { gotoPlayer, injectPlayerMedia, PLAYER_STATES, PLAYER_BAR_SELECTOR, PLAYER_TITLE_SELECTOR, PLAYER_BAR_DESC, PLAYER_TITLE_DESC } from '../lib/player-mock.js';
 
 const OUT = new URL('./screenshots/', import.meta.url);
 const BASE = 'https://music.youtube.com';
@@ -40,7 +40,9 @@ async function settle(p, mode = 'light') {
 
 async function goHome(p) {
   await p.goto(BASE + '/', { waitUntil: 'commit' });
-  await p.waitForSelector('ytmusic-player-bar', { timeout: 10000 }).catch(() => {});
+  await p.waitForSelector(PLAYER_BAR_SELECTOR, { state: 'attached', timeout: 10000 }).catch((e) => {
+    throw new Error(`goHome: no player bar (${PLAYER_BAR_DESC}): ${e.message.split('\n')[0]}`);
+  });
   await p.waitForTimeout(6500);
   await settle(p);
 }
@@ -52,10 +54,12 @@ async function goHome(p) {
 // artifact — real playback never errors) so the marketing shots stay clean.
 async function seedPlayback(p) {
   await p.goto(BASE + '/watch?v=dQw4w9WgXcQ', { waitUntil: 'commit' });
-  await p.waitForFunction(() => {
-    const t = document.querySelector('ytmusic-player-bar .content-info-wrapper .title');
+  await p.waitForFunction((sel) => {
+    const t = document.querySelector(sel);
     return t && t.textContent.trim().length > 0;
-  }, { timeout: 15000 }).catch(() => {});
+  }, PLAYER_TITLE_SELECTOR, { timeout: 15000 }).catch((e) => {
+    throw new Error(`seedPlayback: no populated now-playing title (${PLAYER_TITLE_DESC}): ${e.message.split('\n')[0]}`);
+  });
   await p.addStyleTag({ content: 'tp-yt-paper-toast, ytmusic-notification-action-renderer, yt-notification-action-renderer { display: none !important; }' }).catch(() => {});
   await settle(p);
 }
@@ -113,12 +117,12 @@ try {
   // never populates it — see seedPlayback).
   await seedPlayback(p);
   {
-    const bar = p.locator('ytmusic-player-bar:visible').first();
-    try {
-      await bar.waitFor({ state: 'visible', timeout: 8000 });
-      await bar.screenshot({ path: file('05-now-playing-bar.png') });
-      record(new URL('05-now-playing-bar.png', OUT));
-    } catch (e) { notes.push('05: player bar not visible — skipped (' + e.message.split('\n')[0] + ')'); }
+    const bar = p.locator(PLAYER_BAR_SELECTOR).locator('visible=true').first();
+    await bar.waitFor({ state: 'visible', timeout: 8000 }).catch((e) => {
+      throw new Error(`05: no visible player bar (${PLAYER_BAR_DESC}): ${e.message.split('\n')[0]}`);
+    });
+    await bar.screenshot({ path: file('05-now-playing-bar.png') });
+    record(new URL('05-now-playing-bar.png', OUT));
   }
 
   // (No expanded-player marketing shot: under the hermetic fixture the player page's main
