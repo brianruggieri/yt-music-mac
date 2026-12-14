@@ -452,6 +452,31 @@ enum LightThemeEngine {
             // dark so both states (outline / filled-when-active) stay a consistent dark thumb.
             ['ytmusic-player-bar ytmusic-like-button-renderer yt-button-shape, ytmusic-player-bar ytmusic-like-button-renderer svg, ytmusic-player-bar ytmusic-like-button-renderer svg path',
                 'color: rgb(20,20,20); fill: rgb(20,20,20)'],
+            // NEW bottom bar (`ytmusic-miniplayer`, rolling out alongside the old
+            // `ytmusic-player-bar` — both rules sets are kept). Same pins as above:
+            // byline (parent + its text span + links), and the like/dislike thumbs. The new bar
+            // paints byline text from a --yt token the bulk inversion leaves washed-out, links
+            // carry their own CallToAction colour, and the thumb icon markup is state-dependent
+            // (animated lottie `yt-icon` on some states, static `svg` on others; the
+            // `.ytSpecIconShapeHost` span is absent on some loads) — so key the thumbs on the
+            // *-view-model button and its descendants generally, never on that span. Scoped under
+            // `ytmusic-miniplayer`, so the visualizer's own overlay/controls (a separate
+            // #milkviz-canvas-host subtree) can never match.
+            ['ytmusic-miniplayer .ytmusicTrackInfoByline, ytmusic-miniplayer .ytmusicTrackInfoByline .ytAttributedStringHost, ytmusic-miniplayer .ytmusicTrackInfoByline a',
+                'color: rgb(82,82,82)'],
+            // Thumbs. Each *-view-model button carries a scanner-emitted `color` rule at (0,3,1), so
+            // the button parts double `.ytSpecButtonShapeNextHost` to (0,3,4) and actually win (a plain
+            // `button` part sits at (0,1,4) and lost: the button computed rgb(14,14,14)). The glyph is
+            // pinned via `svg` + `svg path`, but `path` EXCLUDES mask/clipPath/defs geometry: a lottie
+            // icon's luminance-mask matte is `fill:#fff` (white = reveal), and forcing it near-black would
+            // hide what it masks. A mask path that HAS its own fill attribute keeps it; a fill-less mask
+            // path still inherits the `svg` part's fill (which SVG defaults to black anyway). Clip paths
+            // ignore fill.
+            // NOT OBSERVED LIVE: the real lottie / pressed (liked) state was never seen — the signed-in
+            // home load came up with an unpopulated bar. This narrowing rests on a synthetic svg (fixture
+            // like host + defs/clipPath/mask/glyph paths: mask stays #fff, glyph and static path rgb(20,20,20)).
+            ['ytmusic-miniplayer like-button-view-model button.ytSpecButtonShapeNextHost.ytSpecButtonShapeNextHost, ytmusic-miniplayer dislike-button-view-model button.ytSpecButtonShapeNextHost.ytSpecButtonShapeNextHost, ytmusic-miniplayer like-button-view-model .ytSpecButtonShapeNextIcon, ytmusic-miniplayer dislike-button-view-model .ytSpecButtonShapeNextIcon, ytmusic-miniplayer like-button-view-model svg, ytmusic-miniplayer dislike-button-view-model svg, ytmusic-miniplayer like-button-view-model svg path:not(mask *):not(clipPath *):not(defs *), ytmusic-miniplayer dislike-button-view-model svg path:not(mask *):not(clipPath *):not(defs *)',
+                'color: rgb(20,20,20); fill: rgb(20,20,20)'],
             // Multi-select checkboxes (#14): same damped ~8% token on the hollow-square svg;
             // the icon-rescue skips it (fill alpha < 0.4 gate). Give the outline a visible
             // weight, and a near-black filled box when checked.
@@ -504,6 +529,12 @@ enum LightThemeEngine {
             // `.title` to win on specificity — equal-specificity would lose, since the
             // engine's selector-fixes are emitted after this block.
             ['.content-info-wrapper.ytmusic-player-bar .title.title.ytmusic-player-bar', 'color: #cc0029'],
+            // Same for the NEW bar's title. The text paints on the child
+            // `span.ytAttributedStringHost` (role=text), which inherits from
+            // `div.ytmusicTrackInfoTitle` (colour from a --yt token the engine inverts). Doubling
+            // the class (`.x.x`) on both lifts specificity above any scanner-emitted fix for
+            // them, rather than leaning on source order (the selector-fixes come after this block).
+            ['ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle, ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle .ytAttributedStringHost.ytAttributedStringHost', 'color: #cc0029'],
             // Active/playing — a red left marker on the selected sidebar (guide) item.
             // The label text stays near-black for legibility; red is the marker, not the
             // word. The app uses the guide drawer (no pivot bar); active entry carries

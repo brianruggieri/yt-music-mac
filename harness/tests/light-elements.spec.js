@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { BASE, SCREENS } from '../screens.js';
+import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
@@ -107,11 +108,12 @@ for (const name of ['player-video', 'player-visualizer']) {
     const ix = INTERACTIONS.find((i) => i.name === name);
     await page.goto(BASE + ix.path, { waitUntil: 'commit' });
     await page.waitForFunction(() => document.documentElement.getAttribute('data-ytm-mode') === 'light', null, { timeout: 20_000 });
-    await page.waitForSelector('ytmusic-player-bar', { state: 'attached', timeout: 20_000 });
+    await page.waitForSelector(PLAYER_BAR_SELECTOR, { state: 'attached', timeout: 20_000 })
+      .catch((e) => { throw new Error(`no player bar (${PLAYER_BAR_DESC}): ${e.message.split('\n')[0]}`); });
     await ix.open(page);
     await page.waitForTimeout(1500);
-    const r = await page.evaluate(() => {
-      const bar = document.querySelector('ytmusic-player-bar');
+    const r = await page.evaluate((barSel) => {
+      const bar = document.querySelector(barSel);
       const probe = document.createElement('span');
       probe.style.color = 'var(--ytmusic-brand-background-solid)';
       document.body.appendChild(probe);
@@ -130,10 +132,83 @@ for (const name of ['player-video', 'player-visualizer']) {
           const btn = e.closest('[aria-label], [title], [id]');
           return { label: btn ? (btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.id) : '?', col, ratio: Math.round(cr(col, bg) * 100) / 100 };
         });
-      return { bg, surface, icons };
-    });
-    expect(r.bg, 'player bar surface').toBe(r.surface);
+      return { bar: bar.localName, bg, surface, icons };
+    }, PLAYER_BAR_SELECTOR);
+    expect(r.bg, `player bar surface (${r.bar})`).toBe(r.surface);
     expect(r.icons.length, `player bar controls found: ${JSON.stringify(r.icons)}`).toBeGreaterThan(5);
     expect(r.icons.filter((i) => i.ratio < 3), 'player bar controls below 3:1').toEqual([]);
+  });
+}
+
+// Now-playing bar look (title red, byline/links damped grey, thumbs near-black) on WHICHEVER bar
+// the page renders: the new `ytmusic-miniplayer` or the old `ytmusic-player-bar`. Both are
+// asserted so neither can regress; if neither exists the test fails (never a silent skip).
+// Computed style of the element that actually paints: the new bar's title text lives in a child
+// `span.ytAttributedStringHost`, the thumbs paint via the button colour + svg/path fill.
+for (const name of ['player-video', 'player-visualizer']) {
+  test(`${name}: now-playing bar title, byline, links and thumbs carry the light-theme colours`, async ({ page }, info) => {
+    test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+    test.skip(!!process.env.YTM_LIVE, 'fixture-only: needs the fixture\'s populated bar (byline links, thumbs); a live cookieless bar has none and the inline audit timing varies');
+    const { INTERACTIONS } = await import('../screens.js');
+    const ix = INTERACTIONS.find((i) => i.name === name);
+    await page.goto(BASE + ix.path, { waitUntil: 'commit' });
+    await page.waitForFunction(() => document.documentElement.getAttribute('data-ytm-mode') === 'light', null, { timeout: 20_000 });
+    await page.waitForSelector(PLAYER_BAR_SELECTOR, { state: 'attached', timeout: 20_000 })
+      .catch((e) => { throw new Error(`no player bar (${PLAYER_BAR_DESC}): ${e.message.split('\n')[0]}`); });
+    await ix.open(page);
+    await page.waitForTimeout(1500);
+    const r = await page.evaluate(() => {
+      const mini = document.querySelector('ytmusic-miniplayer');
+      const bar = mini || document.querySelector('ytmusic-player-bar');
+      const kind = mini ? 'ytmusic-miniplayer' : 'ytmusic-player-bar';
+      const bg = getComputedStyle(bar).backgroundColor;
+      const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+      const L = (s) => { const [r, g, b] = s.match(/[\d.]+/g).map(Number); return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b); };
+      const cr = (a, b) => { const x = L(a), y = L(b); return Math.round(((Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)) * 100) / 100; };
+      const txt = (el) => { const c = getComputedStyle(el).color; return { color: c, ratio: cr(c, bg) }; };
+      const all = (sel) => [...bar.querySelectorAll(sel)];
+      const sels = mini
+        ? { title: '.ytmusicTrackInfoTitle', titleText: '.ytmusicTrackInfoTitle .ytAttributedStringHost', byline: '.ytmusicTrackInfoByline', links: '.ytmusicTrackInfoByline a', thumbs: 'like-button-view-model, dislike-button-view-model' }
+        : { title: '.content-info-wrapper .title', titleText: null, byline: 'yt-formatted-string.byline', links: 'yt-formatted-string.byline a', thumbs: 'ytmusic-like-button-renderer' };
+      const thumbs = all(sels.thumbs).flatMap((host) => {
+        // The glyph is painted by the svg path's `fill` (the button's own `color` is YT's text token
+        // and does not paint it), so that is the value asserted on both bars.
+        return [...host.querySelectorAll('svg path')].map((e) => ({ host: host.localName, el: e.localName, color: getComputedStyle(e).fill }));
+      });
+      return {
+        kind, bg,
+        title: all(sels.title).map(txt),
+        titleText: sels.titleText ? all(sels.titleText).map(txt) : [],
+        byline: all(sels.byline).map(txt),
+        links: all(sels.links).map(txt),
+        thumbs,
+        thumbHosts: [...new Set(thumbs.map((t) => t.host))],
+      };
+    });
+    const note = JSON.stringify(r);
+    const RED = 'rgb(204, 0, 41)', GREY = 'rgb(82, 82, 82)', INK = 'rgb(20, 20, 20)';
+    expect(r.title.length, `${r.kind}: title found ${note}`).toBeGreaterThan(0);
+    expect(r.byline.length, `${r.kind}: byline found ${note}`).toBeGreaterThan(0);
+    expect(r.links.length, `${r.kind}: at least one byline link ${note}`).toBeGreaterThan(0);
+    expect(r.thumbs.length, `${r.kind}: thumbs found ${note}`).toBeGreaterThan(0);
+    if (r.kind === 'ytmusic-miniplayer') {
+      expect(r.titleText.length, `title text span found ${note}`).toBeGreaterThan(0);
+      expect(r.thumbHosts.sort(), `both like and dislike present ${note}`).toEqual(['dislike-button-view-model', 'like-button-view-model']);
+    }
+    // Title colour. The red rule (Red Ink #cc0029) must WIN on the title container (proves it beats
+    // the engine's black inversion by specificity) — asserted where the container is not itself the
+    // painted text (the new bar: div.ytmusicTrackInfoTitle > span.ytAttributedStringHost). The PAINTED
+    // text is not exactly #cc0029: the bar band is #dedede and #cc0029 on it is 4.34:1 (< 4.5), so the
+    // inline contrast audit darkens it (observed rgb(145, 0, 29), 7.03:1) — on BOTH bars (on the old bar
+    // the container IS the painted element). Rule: still red, and >= 4.5:1 (checked below).
+    if (r.kind === 'ytmusic-miniplayer') for (const t of r.title) expect(t.color, `${r.kind} title container ${note}`).toBe(RED);
+    for (const t of (r.titleText.length ? r.titleText : r.title)) {
+      const [R, G, B] = t.color.match(/[\d.]+/g).map(Number);
+      // R >= 100 is an absolute floor: the ratio test alone passes rgb(0,0,0) / near-black.
+      expect(R >= 100 && R >= 2 * G && R >= 2 * B, `${r.kind} painted title still red (observed ${t.color}) ${note}`).toBe(true);
+    }
+    for (const t of [...r.byline, ...r.links]) expect(t.color, `${r.kind} byline/link ${note}`).toBe(GREY);
+    for (const t of r.thumbs) expect(t.color, `${r.kind} thumb ${t.host} ${t.el} ${note}`).toBe(INK);
+    for (const t of [...(r.titleText.length ? r.titleText : r.title), ...r.byline, ...r.links]) expect(t.ratio, `${r.kind} text contrast ${note}`).toBeGreaterThanOrEqual(4.5);
   });
 }
