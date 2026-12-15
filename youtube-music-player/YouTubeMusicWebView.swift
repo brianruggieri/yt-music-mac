@@ -96,18 +96,26 @@ class YouTubeMusicViewModel {
         }
     }
 
+    // Transport commands (menu / media keys / Now Playing). Support BOTH bottom bars, mirroring
+    // `ytBtn` in visualizer.js so the two stay consistent: the new `ytmusic-miniplayer` (clicked via
+    // its `.ytmusicPlayerControls<Kind>Button button`) wins when present, else the old
+    // `ytmusic-player-bar` selectors. Optional chaining keeps it a silent no-op if neither exists.
+    private func transportClickJS(miniKind: String, oldSelector: String) -> String {
+        "(document.querySelector('ytmusic-miniplayer') ? document.querySelector('ytmusic-miniplayer .ytmusicPlayerControls\(miniKind)Button button') : document.querySelector('\(oldSelector)'))?.click();"
+    }
+
     func playPause() {
-        let js = "document.querySelector('#play-pause-button')?.click();"
+        let js = transportClickJS(miniKind: "PlayPause", oldSelector: "#play-pause-button")
         webView?.evaluateJavaScript(js)
     }
 
     func nextTrack() {
-        let js = "document.querySelector('.next-button')?.click();"
+        let js = transportClickJS(miniKind: "Next", oldSelector: ".next-button")
         webView?.evaluateJavaScript(js)
     }
 
     func previousTrack() {
-        let js = "document.querySelector('.previous-button')?.click();"
+        let js = transportClickJS(miniKind: "Previous", oldSelector: ".previous-button")
         webView?.evaluateJavaScript(js)
     }
 }

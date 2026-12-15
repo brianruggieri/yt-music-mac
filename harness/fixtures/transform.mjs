@@ -7,8 +7,9 @@ export const AVATAR_SENTINEL = 'https://fixture.invalid/avatar.svg';
 
 const isSep = (t) => !t || /^[\s•&,·|/-]+$/.test(t);
 
-// One text object ({runs:[{text,...}]}) -> single run with `str` (drops nav endpoints;
-// fine for screenshots). Preserves the object identity so siblings stay intact.
+// One text object ({runs:[{text,...}]}) -> single run with `str` (drops nav endpoints).
+// Use setTrackByline below for the player queue: both player bars turn those endpoints
+// into the clickable artist/album anchors that the light-theme checks exercise.
 function setText(textObj, str) {
   if (textObj && Array.isArray(textObj.runs)) textObj.runs = [{ text: str }];
   // Text objects carry their own precomputed a11y label with the ORIGINAL text (a rewritten
@@ -17,6 +18,39 @@ function setText(textObj, str) {
   if (textObj && textObj.accessibility && textObj.accessibility.accessibilityData
       && typeof textObj.accessibility.accessibilityData.label === 'string') {
     textObj.accessibility.accessibilityData.label = str;
+  }
+}
+
+// Rewrite a queue byline without flattening its run structure. The new miniplayer feeds the
+// selected playlistPanelVideoRenderer.longBylineText directly into yt-attributed-string;
+// navigationEndpoint-bearing runs become anchors, while flattened runs become plain text.
+// A run's navigationEndpoint.browseEndpoint.browseId is a real public artist/album id in the
+// capture. It is swapped for a fake id of the same shape (same prefix and length, so the link
+// still renders as an <a> and fixture.mjs still routes a click to the matching fake detail
+// page); `idMap` remembers real -> fake so the final pass rewrites the same id wherever else it
+// appears (menu items, ...).
+function fakeBrowseId(orig, n) {
+  const prefix = orig.startsWith('MPREb_') ? 'MPREb_' : orig.startsWith('UC') ? 'UC' : orig.slice(0, 2);
+  const body = `fixture${n}`.padEnd(orig.length - prefix.length, 'x').slice(0, orig.length - prefix.length);
+  return prefix + body;
+}
+function setTrackByline(textObj, replacements, idMap) {
+  if (!textObj || !Array.isArray(textObj.runs)) return;
+  let i = 0;
+  textObj.runs = textObj.runs.map((run) => {
+    if (isSep(run.text)) return { ...run };
+    const text = replacements[Math.min(i++, replacements.length - 1)];
+    const out = { ...run, text };
+    const be = run.navigationEndpoint?.browseEndpoint;
+    if (be && typeof be.browseId === 'string' && be.browseId) {
+      if (!idMap.has(be.browseId)) idMap.set(be.browseId, fakeBrowseId(be.browseId, idMap.size));
+      out.navigationEndpoint = { ...run.navigationEndpoint, browseEndpoint: { ...be, browseId: idMap.get(be.browseId) } };
+    }
+    return out;
+  });
+  if (textObj.accessibility?.accessibilityData
+      && typeof textObj.accessibility.accessibilityData.label === 'string') {
+    textObj.accessibility.accessibilityData.label = textObj.runs.map((run) => run.text || '').join('');
   }
 }
 
@@ -29,6 +63,46 @@ export function transform(root, fake) {
   const nextArtist = dealer(fake.artists);
   const nextPlaylist = dealer(fake.playlists);
   const np = fake.nowPlaying;
+  const browseIds = new Map();   // real byline browseId -> same-shape fake (see setTrackByline)
+
+  // The signed-in session's queue id (`QP…`) rides in many places of a /next response: raw in
+  // queueTarget.backingQueuePlaylistId, deletePlaylistEndpoint.playlistId and the shuffle
+  // watchEndpoint.playlistId, and as base64 bytes inside playlistEditParams, watchEndpoint
+  // params/playerParams, serializedContextData and queueContextParams. Collect every such id
+  // first, then replace it everywhere with one fixed same-length fake in the final string pass.
+  const queueIds = new Set();
+  (function findQueueIds(n) {
+    if (Array.isArray(n)) return n.forEach(findQueueIds);
+    if (!n || typeof n !== 'object') return;
+    for (const k of Object.keys(n)) {
+      const v = n[k];
+      if (typeof v === 'string' && v.length >= 20 && /^QP[\w-]+$/.test(v)
+          && (k === 'backingQueuePlaylistId' || k === 'playlistId')) queueIds.add(v);
+      else findQueueIds(v);
+    }
+  })(root);
+  const fakeQueueId = (q) => 'QPfixtureQueue'.padEnd(q.length, '0').slice(0, q.length);
+  // Replace a queue id inside a base64 / base64url string (optionally with %3D padding) by
+  // decoding it, swapping the id's bytes for the same-length fake, and re-encoding it in the
+  // original style, so the protobuf layout around it is untouched.
+  function fixQueueB64(s, q) {
+    if (s.length < 24 || !/^[A-Za-z0-9_\-+/%]+={0,2}(%3D){0,2}$/i.test(s)) return s;
+    const pct = /%3D/i.test(s), urlSafe = /[-_]/.test(s), padded = /=|%3D/i.test(s);
+    const bytes = Buffer.from(s.replace(/%3D/gi, '='), 'base64');
+    const at = bytes.indexOf(q);
+    if (at < 0) return s;
+    const fake = Buffer.from(fakeQueueId(q));
+    for (let i = bytes.indexOf(q); i >= 0; i = bytes.indexOf(q, i + 1)) fake.copy(bytes, i);
+    let out = bytes.toString('base64');
+    if (urlSafe) out = out.replace(/\+/g, '-').replace(/\//g, '_');
+    if (!padded) out = out.replace(/=+$/, '');
+    else if (pct) out = out.replace(/=/g, '%3D');
+    return out;
+  }
+  // "58K" / "1.7M" / "2,300" -> 58000 / 1700000 / 2300 (the fake like count comes from the
+  // fake track in fake-user.json, so the visible title, the numbers and the a11y text agree).
+  const parseCount = (t) => Math.round(parseFloat(String(t).replace(/,/g, '')) * ({ K: 1e3, M: 1e6, B: 1e9 }[String(t).trim().slice(-1).toUpperCase()] || 1));
+  const likeN = parseCount(np.likes);
 
   // original -> fake name pairs collected while rewriting visible runs. A final pass
   // rewrites accessibility `label`s that embed the ORIGINAL names ("Play <title> - <artist>")
@@ -73,6 +147,15 @@ export function transform(root, fake) {
     // replayable without the account's cookies, but a mock harness has no use for ~2k real
     // ones — blank them (security review hygiene).
     if (typeof node.feedbackToken === 'string') node.feedbackToken = '';
+    // Token jars (responseContext.innertubeTokenJar.appTokens[].value, consistencyTokenJars[]
+    // .encryptedTokenJarContents) are session-bound blobs from the signed-in capture; empty
+    // them like visitorData. build-fixtures.mjs refuses a populated one.
+    if (node.innertubeTokenJar && Array.isArray(node.innertubeTokenJar.appTokens)) {
+      for (const t of node.innertubeTokenJar.appTokens) if (t && typeof t.value === 'string') t.value = '';
+    }
+    if (typeof node.encryptedTokenJarContents === 'string') node.encryptedTokenJarContents = '';
+    // Share panel: opaque per-share client parameter identifier.
+    if (typeof node.clientParamIdentifier === 'string') node.clientParamIdentifier = 'fixtureClientParam'.padEnd(node.clientParamIdentifier.length, '0').slice(0, node.clientParamIdentifier.length);
     // The real typed search query rides in every result's searchEndpoint (filter chips,
     // suggestions) — swap it for a fake in-universe query.
     if (node.searchEndpoint && typeof node.searchEndpoint.query === 'string') node.searchEndpoint.query = 'nova sonder';
@@ -159,12 +242,69 @@ export function transform(root, fake) {
       const r = node.playlistPanelVideoRenderer, s = nextSong();
       rename(firstRun(r.title), s.title);
       if (r.longBylineText && Array.isArray(r.longBylineText.runs)) {
-        for (const run of r.longBylineText.runs) if (!isSep(run.text)) rename(run.text, s.artist);
+        const replacements = [s.artist, s.album, '2024'];
+        let i = 0;
+        for (const run of r.longBylineText.runs) {
+          if (!isSep(run.text)) rename(run.text, replacements[Math.min(i++, replacements.length - 1)]);
+        }
+      }
+      if (r.shortBylineText && Array.isArray(r.shortBylineText.runs)) {
+        for (const run of r.shortBylineText.runs) if (!isSep(run.text)) rename(run.text, s.artist);
       }
       setText(r.title, s.title);
-      setText(r.longBylineText, `${s.artist} • ${s.album} • 2024`);
+      setTrackByline(r.longBylineText, [s.artist, s.album, '2024'], browseIds);
+      setTrackByline(r.shortBylineText, [s.artist], browseIds);
       setText(r.lengthText, s.durationText);
       setThumb(r, `${ASSET}/album/${slug(s.album)}.png`);
+    }
+    // The refreshed next response uses the ViewModel action bar consumed by
+    // ytmusic-miniplayer. Keep its structure, but replace the captured track's visible like
+    // count so the fake track pool remains the only content shown by fixture mode.
+    if (node.segmentedLikeDislikeButtonViewModel) {
+      const r = node.segmentedLikeDislikeButtonViewModel;
+      if (r.likeCountEntity) {
+        r.likeCountEntity.likeCountIfLikedNumber = String(likeN + 1);
+        r.likeCountEntity.likeCountIfDislikedNumber = String(likeN);
+        r.likeCountEntity.likeCountIfIndifferentNumber = String(likeN);
+      }
+      (function fakeLikeCount(n) {
+        if (!n || typeof n !== 'object') return;
+        for (const k of Object.keys(n)) {
+          if (k === 'title' && typeof n[k] === 'string' && /^[\d.,]+\s*[KMB]?$/i.test(n[k].trim())) n[k] = np.likes;
+          else if (k === 'accessibilityText' && typeof n[k] === 'string'
+              && /like this video along with/i.test(n[k])) {
+            n[k] = `like this video along with ${likeN.toLocaleString('en-US')} other people`;
+          } else fakeLikeCount(n[k]);
+        }
+      })(r);
+    }
+    // SYNTHETIC, not captured: current /next responses no longer include
+    // playerOverlayRenderer.actions[].likeButtonRenderer, so this derives that legacy renderer
+    // from the captured ViewModel like/dislike commands. Only the OLD bottom bar
+    // (<ytmusic-player-bar>) reads it; the new <ytmusic-miniplayer> reads the ViewModel action
+    // bar instead. Both vendored shells now boot the miniplayer, so NO current fixture exercises
+    // this output; it is kept for the logged follow-up that adds an old-bar fixture variant.
+    if (node.playerOverlayRenderer && !node.playerOverlayRenderer.actions) {
+      const overlay = node.playerOverlayRenderer;
+      const segmented = overlay.videoActionBar?.videoActionBarViewModel?.buttons
+        ?.map((button) => button.buttonViewModel?.segmentedLikeDislikeButtonViewModel)
+        .find(Boolean);
+      const likeModel = segmented?.likeButtonViewModel?.likeButtonViewModel;
+      const dislikeModel = segmented?.dislikeButtonViewModel?.dislikeButtonViewModel;
+      const likeToggle = likeModel?.toggleButtonViewModel?.toggleButtonViewModel;
+      const dislikeToggle = dislikeModel?.toggleButtonViewModel?.toggleButtonViewModel;
+      const likeCommand = likeToggle?.defaultButtonViewModel?.buttonViewModel?.onTap?.innertubeCommand;
+      const dislikeCommand = dislikeToggle?.defaultButtonViewModel?.buttonViewModel?.onTap?.innertubeCommand;
+      const indifferentCommand = likeToggle?.toggledButtonViewModel?.buttonViewModel?.onTap?.innertubeCommand;
+      if (likeCommand?.likeEndpoint && dislikeCommand?.likeEndpoint && indifferentCommand?.likeEndpoint) {
+        overlay.actions = [{ likeButtonRenderer: {
+          target: likeCommand.likeEndpoint.target,
+          likeStatus: likeModel?.likeStatusEntity?.likeStatus || 'INDIFFERENT',
+          trackingParams: likeCommand.clickTrackingParams || '',
+          likesAllowed: true,
+          serviceEndpoints: [likeCommand, dislikeCommand, indifferentCommand],
+        } }];
+      }
     }
     // --- now-playing (player.json) ---
     if (node.videoDetails && typeof node.videoDetails === 'object') {
@@ -379,6 +519,8 @@ export function transform(root, fake) {
     // plain replace only: a shared /g/ regex's .test() guard would advance lastIndex across
     // strings (the footgun the review flagged); replace() resets it and no-ops on no match.
     for (const [re, f] of pairs) s = s.replace(re, f);
+    for (const q of queueIds) { s = s.split(q).join(fakeQueueId(q)); s = fixQueueB64(s, q); }
+    for (const [real, fk] of browseIds) if (s.includes(real)) s = s.split(real).join(fk);
     if (EMAIL_LINE.test(s)) s = `${fake.profile.name} (${fake.profile.email})`;   // no /g/: stateless
     else s = s.replace(HANDLE, `$1${fake.profile.handle}`);   // unconditional: replace() self-resets lastIndex
     return s;
@@ -397,6 +539,19 @@ export function transform(root, fake) {
       else scrub(n[k]);
     }
   })(root);
+
+  // Leak guard (runs inside every build): a token jar that survived the walk means the strip
+  // above regressed. Throwing here makes build-fixtures.mjs fail for that capture.
+  (function assertNoTokenJars(n, path) {
+    if (Array.isArray(n)) return n.forEach((x, i) => assertNoTokenJars(x, `${path}[${i}]`));
+    if (!n || typeof n !== 'object') return;
+    for (const k of Object.keys(n)) {
+      const v = n[k];
+      if (k === 'encryptedTokenJarContents' && v) throw new Error(`transform: populated ${path}.${k} survived the scrub`);
+      if (k === 'innertubeTokenJar') for (const t of v?.appTokens || []) if (t?.value) throw new Error(`transform: populated ${path}.${k}.appTokens value survived the scrub`);
+      assertNoTokenJars(v, `${path}.${k}`);
+    }
+  })(root, '$');
 
   return root;
 }

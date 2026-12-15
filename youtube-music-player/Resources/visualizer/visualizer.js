@@ -612,7 +612,7 @@
                 // near-black in dark) instead of being a hard white/black block.
                 // z-index 3: sit in the same layer as YT's media stage (ytmusic-player-page is
                 // fixed z-index:2; the video/art live inside it). Above the stage media, but below
-                // the player-bar (4), nav-bar (5), tooltips (1002) and menu/dialog overlays
+                // the player bar (ytmusic-player-bar / ytmusic-miniplayer, 4), nav-bar (5), tooltips (1002) and menu/dialog overlays
                 // (iron-overlay-manager, >=1000) — so every YT popup stacks over the visualizer
                 // exactly as it does over the video, instead of being hidden by our opaque bg.
                 _canvasHost.style.cssText =
@@ -1309,7 +1309,14 @@
 
     // Best-effort: YT Music's player-bar transport controls. Selectors are confirmed in QA
     // (headless DOM inspection isn't possible — see the file's segment-detection note).
+    // Supports BOTH bars: the new `ytmusic-miniplayer` (rolling out) is preferred when present,
+    // else the old `ytmusic-player-bar`.
     function ytBtn(kind) {
+        const mini = document.querySelector('ytmusic-miniplayer');
+        if (mini) {
+            const cls = { play: 'PlayPause', prev: 'Previous', next: 'Next' }[kind];
+            return cls ? mini.querySelector('.ytmusicPlayerControls' + cls + 'Button button') : null;
+        }
         const bar = document.querySelector('ytmusic-player-bar');
         if (!bar) return null;
         const map = {
@@ -1359,7 +1366,7 @@
 
     // YT's native video-fullscreen chrome. Selector list confirmed/extended by the Step 0 spike.
     function videoFsChrome() {
-        const sels = ['ytmusic-player-bar', '.ytp-chrome-bottom', '.ytmusic-player-bar'];
+        const sels = ['ytmusic-miniplayer', 'ytmusic-player-bar', '.ytp-chrome-bottom', '.ytmusic-player-bar'];
         for (let i = 0; i < sels.length; i++) {
             const el = document.querySelector(sels[i]);
             if (el) return el;
