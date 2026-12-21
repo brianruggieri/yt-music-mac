@@ -6,6 +6,10 @@ import { gotoPlayer, injectPlayerMedia, PLAYER_STATES } from './lib/player-mock.
 
 export const BASE = 'https://music.youtube.com';
 
+// Skip reason for a fixture-only screen under the live canary (YTM_LIVE), else null.
+export const liveSkip = (screen) => (process.env.YTM_LIVE && screen.fixtureOnly
+  ? `fixture-only screen: ${screen.path} exists only in the fixtures, live YT renders it empty` : null);
+
 // Route-reachable screens (no interaction needed).
 // Detail-page paths use PUBLIC entity IDs (from the gitignored captures) — under fixtures the
 // browse route serves the fake detail fixture for ANY MPREb_/VL/UC browseId, so the specific
@@ -19,7 +23,9 @@ export const SCREENS = [
   { name: 'album-detail', path: '/browse/MPREb_DYSzDJvUSDu' },
   { name: 'playlist-detail', path: '/playlist?list=PLL-QUKxvck0fMtxQ2aXuU_872TdKnEcLm' },
   { name: 'artist-detail', path: '/channel/UCRr1xG_2WIDs18a6cIiCxeA' },
-  { name: 'self-mix', path: '/channel/UCselfMix000000000000000' },   // self-channel "Personal mix" auto-mix card
+  // self-channel "Personal mix" auto-mix card. The channel ID is synthetic: the page exists only
+  // in the fixtures (fixtures/build-self-mix.mjs), so live YT renders an empty page for it.
+  { name: 'self-mix', path: '/channel/UCselfMix000000000000000', fixtureOnly: true },
   { name: 'podcasts', path: '/podcasts' },
   { name: 'search-empty', path: '/search?q=zzqxwvkjhgp0987xyz' },   // "No results" empty state
   // NOTE (un-gated): empty-LIBRARY state can't be fabricated (this account has content, no

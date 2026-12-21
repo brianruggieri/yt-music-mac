@@ -47,8 +47,26 @@ export async function installVisualizer(page) {
 
 // Navigate to the player page and hide the ad/upsell/toast chrome YT surfaces on /watch.
 export async function gotoPlayer(page, base) {
+  const live = !!process.env.YTM_LIVE;
+  const t0 = Date.now();
+  const log = (step) => { if (live) console.log(`[gotoPlayer] +${Date.now() - t0}ms ${step}`); };
+  // Live canary: /watch autoplays a real track. On the GitHub macOS runner every player test hung
+  // (page.evaluate / rAF polls never returned → 90s timeouts; contrast.spec skips live player
+  // states for the same symptom). HYPOTHESIS, not yet confirmed on CI: that playback starves the
+  // page. Nothing here needs sound or frames — the tests read chrome and click handlers — so keep
+  // media from ever starting; the state log below shows what CI actually got. Fixture mode has
+  // no streams. YTM_ALLOW_PLAYBACK=1 turns the block off for an A/B run.
+  if (live) page.on('pageerror', (e) => log('pageerror ' + String(e.message).split('\n')[0].replace(/\?\S*/g, '?…').slice(0, 160)));
+  if (live && !process.env.YTM_ALLOW_PLAYBACK) {
+    await page.addInitScript({ content: `(() => {
+      const P = HTMLMediaElement.prototype;
+      P.play = function () { try { this.pause(); } catch (e) {} return Promise.resolve(); };
+      Object.defineProperty(P, 'autoplay', { configurable: true, get() { return false; }, set() {} });
+    })();` });
+  }
   await installVisualizer(page);
   await page.goto(base + '/watch?v=dQw4w9WgXcQ', { waitUntil: 'commit' });
+  log('committed /watch');
   // No .catch here: if /watch stops seeding playback (fixture / YT DOM change) the title
   // never populates — throw so the caller's skip/note path surfaces the broken fixture
   // instead of baselining an unseeded page.
@@ -58,7 +76,23 @@ export async function gotoPlayer(page, base) {
   }, PLAYER_TITLE_SELECTOR, { timeout: 15000 }).catch((e) => {
     throw new Error(`gotoPlayer: no populated now-playing title (${PLAYER_TITLE_DESC}): ${e.message.split('\n')[0]}`);
   });
+  log('title populated');
+  if (live) {
+    // Diagnostics for the canary log: which bar, and whether any media is actually running.
+    // Bounded, so a starved page reports itself instead of eating the test timeout here.
+    const info = await Promise.race([
+      page.evaluate(() => ({
+        milkviz: typeof window.MilkViz,
+        playerPage: (() => { const p = document.querySelector('ytmusic-player-page'); return p ? getComputedStyle(p).display + '/' + Math.round(p.getBoundingClientRect().height) + 'px' : 'none'; })(),
+        bar: document.querySelector('ytmusic-miniplayer') ? 'miniplayer' : document.querySelector('ytmusic-player-bar') ? 'player-bar' : 'none',
+        media: [...document.querySelectorAll('video,audio')].map((m) => ({ paused: m.paused, t: +m.currentTime.toFixed(2), rs: m.readyState })),
+      })).catch((e) => 'evaluate error: ' + String(e.message).split('\n')[0]),
+      new Promise((r) => setTimeout(() => r('page.evaluate unresponsive for 5s'), 5000)),
+    ]);
+    log('state ' + JSON.stringify(info));
+  }
   await page.locator('ytmusic-player-page').first().waitFor({ state: 'visible', timeout: 8000 });
+  log('player page visible');
   await page.addStyleTag({
     content: `ytmusic-mealbar-promo-renderer, ytmusic-you-there-renderer, tp-yt-paper-toast,
       ytmusic-notification-action-renderer, yt-notification-action-renderer, ytmusic-popup-container,
@@ -89,6 +123,7 @@ export async function gotoPlayer(page, base) {
   // Let visualizer.js inject its segment (observer-driven).
   await page.waitForSelector('#milkviz-seg-btn', { timeout: 5000 }).catch(() => {});
   await page.waitForTimeout(1500);
+  log('ready');
 }
 
 // Inject the mock media for `state` into the player's media stage (append INTO the media element

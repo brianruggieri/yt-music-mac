@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
-import { BASE, SCREENS } from '../screens.js';
+import { BASE, SCREENS, liveSkip } from '../screens.js';
 import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
@@ -78,6 +78,8 @@ test('the stripe fallback is lightened without overriding inline colours', async
 // strength; dark keeps YT's own values.
 for (const screen of ['search', 'self-mix']) {
   test(`${screen}: card-shelf panels stay a light-surface tint`, async ({ page }, info) => {
+    const s = SCREENS.find((x) => x.name === screen);
+    test.skip(!!liveSkip(s), liveSkip(s));
     const mode = info.project.name;
     await open(page, screen, mode, 'ytmusic-card-shelf-renderer .card-content-container');
     const [hero, list] = await page.evaluate(() => ['card-content-container', 'undercards-container']
@@ -94,6 +96,27 @@ for (const screen of ['search', 'self-mix']) {
     }
   });
 }
+
+// The page-header Play button is the engine's brand-red CTA with a white triangle. Live YT
+// (Dec 2026) now gives some playlist headers 4 action buttons, which pulls Play into YT's
+// `[num-header-buttons="4"] .action-buttons > *` translucent-white film rule. The scanner inverts
+// that film to a dark alpha and re-emits it at YT's (0,7,2)-ish specificity, which beat the red
+// rule: a white triangle on a light-grey disc (1.1:1). The fixture's header has 3 buttons, so
+// force the 4-button layout here to put Play under that rule.
+test('playlist header Play keeps its brand-red disc when YT lays out 4 header buttons', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  await open(page, 'playlist-detail', 'light', 'ytmusic-responsive-header-renderer ytmusic-play-button-renderer');
+  await page.evaluate(() => {
+    document.querySelector('ytmusic-responsive-header-renderer').setAttribute('num-header-buttons', '4');
+  });
+  await page.waitForTimeout(500);
+  const r = await page.evaluate(() => {
+    const pb = document.querySelector('ytmusic-responsive-header-renderer ytmusic-play-button-renderer');
+    return { bg: getComputedStyle(pb).backgroundColor, fill: getComputedStyle(pb.querySelector('svg')).fill };
+  });
+  expect(r.bg, 'header Play disc is brand red').toBe('rgb(255, 0, 51)');
+  expect(r.fill, 'header Play triangle is white').toBe('rgb(255, 255, 255)');
+});
 
 // Player bar on the open player page (Dec 2026): YT used to restyle the bar to the page colour
 // there; it now keeps the raised #212121 bar (brand-background-solid) on every screen in dark.
