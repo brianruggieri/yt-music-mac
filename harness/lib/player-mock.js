@@ -36,6 +36,13 @@ export const PLAYER_TITLE_DESC = '`ytmusic-miniplayer .ytmusicTrackInfoTitle` or
 
 export const PLAYER_STATES = Object.keys(MEDIA);
 
+// Skip reason for the /watch player tests under the live canary (YTM_LIVE), else null. On the
+// GitHub macOS runner YT's own live /watch page stops answering Playwright ~2–11 s after load
+// (runs 50835104106, 50852148905): playback was blocked and visualizer.js left out, and
+// app-transport, which loads none of our code, hangs the same way. They stay gated offline.
+export const LIVE_PLAYER_SKIP = process.env.YTM_LIVE
+  ? 'live /watch hangs on the CI runner (YT-side, not our code); covered by the fixture gate' : null;
+
 // Seed the real visualizer script (+ its support flag) so the app's actual 3-way toggle injects.
 // MUST run before the /watch navigation: the script self-boots off DOMContentLoaded and a
 // MutationObserver, and page CSP (require-trusted-types-for 'script') blocks addScriptTag, so
