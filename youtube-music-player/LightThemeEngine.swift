@@ -321,7 +321,14 @@ enum LightThemeEngine {
             // the page header CTA and the left-bar (guide) playlist buttons. These are
             // real circular buttons, so a #f03 fill reads as a proper brand play button.
             // More specific than the knockout above, so the white glyph wins there.
-            ['ytmusic-responsive-header-renderer ytmusic-play-button-renderer, ytmusic-detail-header-renderer ytmusic-play-button-renderer, ytmusic-guide-entry-renderer ytmusic-play-button-renderer',
+            // `:not(#ytm-x)` (matches every element) adds ID-level specificity to the red
+            // fill: the scanner re-emits YT's header-button film rules with their own long
+            // attribute/class selectors (e.g. `[is-playlist-detail-page][num-header-buttons="4"]
+            // .action-buttons… > *`, ~(0,7,2)), and a 4-button header puts Play under one —
+            // its inverted dark film then out-specified this red and left a white triangle on
+            // a light-grey disc (1.1:1). Class-only selectors can't outrank an ID, so no future
+            // scanned film can either, without a selector-counting race.
+            ['ytmusic-responsive-header-renderer ytmusic-play-button-renderer:not(#ytm-x), ytmusic-detail-header-renderer ytmusic-play-button-renderer:not(#ytm-x), ytmusic-guide-entry-renderer ytmusic-play-button-renderer:not(#ytm-x)',
                 'background-color: #ff0033'],
             ['ytmusic-responsive-header-renderer ytmusic-play-button-renderer yt-icon, ytmusic-responsive-header-renderer ytmusic-play-button-renderer svg, ytmusic-detail-header-renderer ytmusic-play-button-renderer yt-icon, ytmusic-detail-header-renderer ytmusic-play-button-renderer svg, ytmusic-guide-entry-renderer ytmusic-play-button-renderer yt-icon, ytmusic-guide-entry-renderer ytmusic-play-button-renderer svg',
                 'color: #ffffff; fill: #ffffff'],

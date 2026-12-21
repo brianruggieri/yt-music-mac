@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { PROBE } from '../lib/probe-inpage.js';
-import { BASE, SCREENS } from '../screens.js';
+import { BASE, SCREENS, liveSkip } from '../screens.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
@@ -81,6 +81,7 @@ for (const screen of SCREENS) {
     // it can't tell us anything about our code — and it was the slowest file there (~5m). The
     // fixture gate still runs dark, which is where "engine stays inert" is actually asserted.
     test.skip(!!process.env.YTM_LIVE && info.project.name === 'dark', 'live dark state sweep dropped: audits YT, not us');
+    test.skip(!!liveSkip(screen), liveSkip(screen));
     // Runs in BOTH light and dark. Light audits our theme; dark is a canary — it asserts the
     // engine stays inert (native dark unbroken) and that YT dark stays accessible. Fixtures
     // make dark deterministic, so this is stable rather than the old flaky live sweep.

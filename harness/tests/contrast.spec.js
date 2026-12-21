@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { auditContrast } from '../lib/audit.js';
-import { BASE, SCREENS, INTERACTIONS } from '../screens.js';
+import { BASE, SCREENS, INTERACTIONS, liveSkip } from '../screens.js';
 import { PLAYER_STATES } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
@@ -75,6 +75,7 @@ function report(screen, failures) {
 
 for (const screen of SCREENS) {
   test(`${screen.name}`, async ({ page }, info) => {
+    test.skip(!!liveSkip(screen), liveSkip(screen));
     const mode = info.project.name; // 'light' | 'dark'
     await page.goto(BASE + screen.path, { waitUntil: 'commit' });
     await settle(page, mode);
