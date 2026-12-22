@@ -3,7 +3,7 @@ import { loadEngineScript } from '../lib/engine.js';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { gotoPlayer } from '../lib/player-mock.js';
-import { PLAYER_BAR_DESC } from '../lib/player-mock.js';
+import { PLAYER_BAR_DESC, LIVE_PLAYER_SKIP } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
@@ -93,6 +93,7 @@ async function bootViz(page) {
 }
 
 test('visualizer fullscreen prev/play/next proxy-click the real buttons of the rendered bar', async ({ page }) => {
+  test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
   const which = await bootViz(page);
   await page.evaluate(() => window.MilkViz.setActive(true));
   await page.evaluate(() => {
@@ -132,6 +133,7 @@ test('visualizer fullscreen prev/play/next proxy-click the real buttons of the r
 });
 
 test('video-fullscreen idle hides then reveals the rendered bar chrome', async ({ page }) => {
+  test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
   const which = await bootViz(page);
   const sel = which;
   // Video fullscreen = a fullscreen element that is not the visualizer canvas host.

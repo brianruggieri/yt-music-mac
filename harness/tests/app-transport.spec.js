@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { gotoPlayer, PLAYER_BAR_DESC } from '../lib/player-mock.js';
+import { gotoPlayer, PLAYER_BAR_DESC, LIVE_PLAYER_SKIP } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 // The macOS app's own transport commands (menu / media keys / Now Playing) are JS strings in
@@ -35,6 +35,7 @@ test.beforeEach(async ({ page, context }) => {
 test.afterEach(async ({ page }, info) => { await assertFixtureRoute(page, info); });
 
 test('app transport commands (playPause/nextTrack/previousTrack) click the rendered bar once', async ({ page }) => {
+  test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
   const src = readFileSync(SWIFT, 'utf8');
   const cmds = { playPause: extractJS(src, 'playPause'), nextTrack: extractJS(src, 'nextTrack'), previousTrack: extractJS(src, 'previousTrack') };
   for (const [k, js] of Object.entries(cmds)) expect(js.length, `extracted JS for ${k}`).toBeGreaterThan(10);

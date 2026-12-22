@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { BASE, SCREENS, liveSkip } from '../screens.js';
-import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC } from '../lib/player-mock.js';
+import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC, LIVE_PLAYER_SKIP } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
@@ -127,6 +127,7 @@ test('playlist header Play keeps its brand-red disc when YT lays out 4 header bu
 for (const name of ['player-video', 'player-visualizer']) {
   test(`${name}: player bar keeps the app-wide bar surface and readable controls`, async ({ page }, info) => {
     test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+    test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
     const { INTERACTIONS } = await import('../screens.js');
     const ix = INTERACTIONS.find((i) => i.name === name);
     await page.goto(BASE + ix.path, { waitUntil: 'commit' });
