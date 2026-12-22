@@ -74,7 +74,7 @@ inline (`PIN_TOKENS`) because YT poisons the semantic tokens from page content.
 
 | Role | Value | Notes |
 |------|-------|-------|
-| Primary text | ~`#0A0A0A` (near-black) | Inverted from YT's white primitive |
+| Primary text | ~`#0E0E0E` (near-black) | Inverted from YT's root `--ytmusic-text-primary`. `scan()` lets a root-scoped (`html`/`:root`/`body`) definition replace a component-scoped one: first-seen-wins once took a sidebar drag-and-drop `#aaa` as the page value and greyed every title to `#555`. |
 | Secondary / caption | **~7:1** (≈`#525252`) | YT's secondary text is *translucent* white. The cascade fix: `invert()` preserves the alpha for text (`keepAlpha`), so it flips to a dark translucent grey instead of a near-invisible one — fixing it everywhere by cascade, not per-element. The audit is a backstop and clamps any residual to the **READABLE (~7:1)** target, matching YT's own `#555` secondary rather than the bare 4.5 floor. |
 | Focus ring | `#1A73E8` (blue) | **Deliberately not red.** See below. |
 
@@ -88,7 +88,7 @@ audit. This rule lives in `audit()`, `harness/lib/audit.js`, and `probe-inpage.j
 ## Where red shows up (and where it doesn't)
 
 Red is the brand's pulse — used **on purpose, in few places**, so it keeps meaning.
-In light mode it appears in exactly three contexts. Everywhere else stays neutral.
+In light mode it appears in exactly four contexts. Everywhere else stays neutral.
 
 ### 1. Active / playing state — "this is live"
 - Progress / scrubber **fill** → YouTube Red `#FF0033` (already brand-hued; keep it).
@@ -106,10 +106,18 @@ In light mode it appears in exactly three contexts. Everywhere else stays neutra
 - **Not** the play buttons overlaid on album/video art — those are square overlays on
   artwork, where a red fill reads as a red box over the image. They keep YT's neutral
   knockout (dark triangle). Red is reserved for the standalone circular affordances.
-- Transport play/pause in the player bar is a different element
-  (`tp-yt-paper-icon-button`) and stays neutral near-black.
+- Transport play/pause in the player bar stays neutral: on the new bar it is a tonal
+  disc (see Surfaces), near-black glyph, no red.
 
-### 3. Hover / active accents — red threaded through navigation
+### 3. The artist Subscribe button — the header's one call to action
+- Unsubscribed: a **filled Red Ink `#CC0029` pill, white label** (~5.6:1; white on
+  `#FF0033` is only ~4:1, short of AA for a 14px label). Dark mode's red-outline style read
+  weak on the light page, so light fills it.
+- Subscribed (`[is-subscribed]`): steps down to the tonal fill with a `#525252` label, so
+  red never reads as "still to do".
+- Shuffle / Mix beside it are tonal, so the header has exactly one filled red control.
+
+### 4. Hover / active accents — red threaded through navigation
 - Section **"More"** / "Show all" links → Red Ink `#CC0029`.
 - Active **tab underline** → 2px `#CC0029`.
 - **Link hover** color → Red Ink `#CC0029`.
@@ -154,6 +162,10 @@ glow; light needs shadow + edges).
   a translucent *white* (`rgba(255,255,255,0.15)`) that's invisible on a light page, so we
   give them a defined card — a subtle `rgba(0,0,0,0.04)` fill plus a 1px **inset ring**
   (box-shadow, not a border, so it never fights the genre color's 6px `border-left`).
+- **Tonal buttons** (New playlist, the player bar's play/pause, mute and ⋮, the artist
+  header's Shuffle / Mix): mirror dark's contrast, not its colour. Dark lifts them with
+  `rgba(255,255,255,0.1)` and **no outline**; light uses `rgba(0,0,0,0.08)`, also with no
+  outline. Translucent, so one value reads on both the page and the darker player bar.
 - **Cards that match the page too closely** get a `rgba(0,0,0,0.12)` border injected
   at runtime (1.4.11 surface contrast).
 

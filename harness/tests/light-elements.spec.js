@@ -235,3 +235,61 @@ for (const name of ['player-video', 'player-visualizer']) {
     for (const t of [...(r.titleText.length ? r.titleText : r.title), ...r.byline, ...r.links]) expect(t.ratio, `${r.kind} text contrast ${note}`).toBeGreaterThanOrEqual(4.5);
   });
 }
+
+// Artist header (Dec 2026): light mode mirrors dark's emphasis by ROLE, not colour-by-colour.
+// Shuffle/Mix are dark's solid white pills; flipped literally they vanished on the light page.
+// They take the tonal role (translucent black fill, no outline), Subscribe is the one filled red
+// call to action, and titles use the real primary-text token (the scanner once took a sidebar
+// drag-and-drop rule's #aaa as the page-wide value, so every title read #555).
+test('artist header: tonal Shuffle/Mix, filled red Subscribe, near-black title', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  await open(page, 'artist-detail', 'light', 'ytmusic-subscribe-button-renderer button');
+  const read = () => page.evaluate(() => {
+    const h = document.querySelector('ytmusic-immersive-header-renderer');
+    const st = (e) => getComputedStyle(e);
+    const pills = [...h.querySelectorAll('button.ytSpecButtonShapeNextFilled.ytSpecButtonShapeNextMono')]
+      .map((b) => ({ label: b.getAttribute('aria-label'), bg: st(b).backgroundColor, shadow: st(b).boxShadow,
+        border: parseFloat(st(b).borderTopWidth) ? st(b).borderTopColor : 'none' }));
+    const sub = h.querySelector('ytmusic-subscribe-button-renderer');
+    const btn = sub.querySelector('button');
+    return {
+      title: st(h.querySelector('.title')).color,
+      pills,
+      sub: { bg: st(btn).backgroundColor, border: parseFloat(st(btn).borderTopWidth) ? st(btn).borderTopColor : 'none',
+        label: st(sub.querySelector('.ytSpecButtonShapeNextButtonTextContent span, .ytSpecButtonShapeNextButtonTextContent')).color,
+        shapeShadow: st(sub.querySelector('yt-button-shape')).boxShadow },
+    };
+  });
+  const got = await read();
+  const [r, g, b] = got.title.match(/\d+/g).map(Number);
+  expect(Math.max(r, g, b), `title ${got.title} should be near-black`).toBeLessThan(40);
+  expect(got.pills.map((p) => p.label)).toEqual(['Shuffle', 'Mix']);
+  for (const p of got.pills) {
+    expect(p.bg, `${p.label} fill`).toBe('rgba(0, 0, 0, 0.08)');
+    expect(p.shadow, `${p.label} ring`).toBe('none');
+    expect(p.border === 'none' || p.border === 'rgba(0, 0, 0, 0)', `${p.label} border ${p.border}`).toBe(true);
+  }
+  expect(got.sub.bg).toBe('rgb(204, 0, 41)');
+  expect(got.sub.label).toBe('rgb(255, 255, 255)');
+  expect(got.sub.border === 'none' || got.sub.border === 'rgba(0, 0, 0, 0)', `subscribe border ${got.sub.border}`).toBe(true);
+  expect(got.sub.shapeShadow, 'no second, square outline on the wrapper').toBe('none');
+
+  // Subscribed state: not in the fixture, so set YT's attribute synthetically. It steps down to tonal.
+  await page.evaluate(() => document.querySelector('ytmusic-immersive-header-renderer ytmusic-subscribe-button-renderer').setAttribute('is-subscribed', ''));
+  const subbed = (await read()).sub;
+  expect(subbed.bg).toBe('rgba(0, 0, 0, 0.08)');
+  expect(subbed.label).toBe('rgb(82, 82, 82)');
+});
+
+// Tonal buttons (New playlist, the player bar's play/pause, mute, ⋮): dark draws them as a white
+// lift with no outline. Light mirrors that — a translucent black fill, still no outline ring.
+test('tonal buttons are a ring-free translucent fill', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  await open(page, 'artist-detail', 'light', 'button.ytSpecButtonShapeNextTonal');
+  const tonal = await page.evaluate(() => [...document.querySelectorAll('button.ytSpecButtonShapeNextTonal')]
+    .filter((b) => b.getBoundingClientRect().width > 0 && !b.closest('ytmusic-av-toggle, #milkviz-canvas-host'))
+    .map((b) => ({ label: b.getAttribute('aria-label') || b.textContent.trim(), bg: getComputedStyle(b).backgroundColor, shadow: getComputedStyle(b).boxShadow })));
+  expect(tonal.length, 'visible tonal buttons').toBeGreaterThan(2);
+  const wrong = tonal.filter((t) => t.bg !== 'rgba(0, 0, 0, 0.08)' || t.shadow !== 'none');
+  expect(wrong, 'tonal buttons with a different fill or a ring').toEqual([]);
+});

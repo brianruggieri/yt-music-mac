@@ -399,14 +399,25 @@ enum LightThemeEngine {
             // border-left, which we keep as YT's category cue.
             ['button.ytmusic-navigation-button-renderer',
                 'background-color: rgba(0,0,0,0.04); box-shadow: inset 0 0 0 1px rgba(0,0,0,0.16)'],
-            // YT "tonal" buttons — the guide's "New playlist" button and tonal buttons
-            // elsewhere — fill themselves with a translucent WHITE (rgba(255,255,255,0.1))
-            // that's invisible on the light page, so the button loses all boundary. Give the
-            // whole tonal class the SAME defined card the navigation buttons get: a subtle
-            // fill + a 1px inset hairline ring. Global by design (matches every tonal button),
-            // not a one-off — tonal buttons are *meant* to read as a filled surface.
-            ['button.ytSpecButtonShapeNextTonal',
-                'background-color: rgba(0,0,0,0.05); box-shadow: inset 0 0 0 1px rgba(0,0,0,0.16)'],
+            // YT "tonal" buttons — the guide's "New playlist", the player bar's play/pause,
+            // mute and ⋮ discs, and tonal buttons elsewhere. In dark they are a translucent
+            // WHITE lift (rgba(255,255,255,0.1)) with NO outline: the fill alone is the
+            // boundary. Mirror that contrast for light — a translucent BLACK fill, still no
+            // outline. (An earlier hairline ring here made every tonal control read as a
+            // heavy outlined disc/pill on the grey bar.) Doubled class: the scanner re-emits
+            // YT's tonal fill inverted at a higher specificity than a single class, which
+            // otherwise outranks this. Translucent on purpose, so the same rule reads on the
+            // page AND the darker player bar, and the inline surface audit (opaque-only) never
+            // stamps a border on it. Global by design: tonal buttons are one role.
+            ['button.ytSpecButtonShapeNextTonal.ytSpecButtonShapeNextTonal',
+                'background-color: rgba(0,0,0,0.08); box-shadow: none'],
+            // The artist header's Shuffle / Mix are "Filled Mono" — a solid #f1f1f1 pill that is
+            // the loudest control on the dark page, but lands on the #f3f3f3 light page as an
+            // invisible pill (the audit then stamped a lone hairline on it). In light they take
+            // the tonal role: Subscribe is the header's one red call to action, and three solid
+            // fills would compete for it.
+            ['ytmusic-immersive-header-renderer button.ytSpecButtonShapeNextFilled.ytSpecButtonShapeNextMono',
+                'background-color: rgba(0,0,0,0.08); box-shadow: none; border-color: transparent'],
             // --- QA batch (2026-06-29) ---
             // Rounded hover (#3/#4/#7): on two-row cards the hover ripple (tp-yt-paper-ripple)
             // and dark scrim (ytmusic-background-overlay-renderer) are SIBLINGS of the
@@ -555,15 +566,25 @@ enum LightThemeEngine {
             // links so it threads red through navigation without repainting every anchor).
             ['ytmusic-responsive-list-item-renderer a.yt-simple-endpoint:hover, ytmusic-shelf-renderer a.yt-simple-endpoint:hover, ytmusic-carousel-shelf-renderer a.yt-simple-endpoint:hover',
                 'color: #cc0029'],
-            // Artist Subscribe button — YT renders it red-accented (red text + red outline), a
-            // deliberate brand splash. In the light immersive header YT's own light foreground
-            // repaints it near-black, dropping the red. Re-assert it: Red Ink text (AA-safe on
-            // the light surface) + a red hairline outline that follows the pill radius, mirroring
-            // dark mode. Scoped to the subscribe renderer so nothing else reddens.
-            ['ytmusic-subscribe-button-renderer yt-formatted-string, ytmusic-subscribe-button-renderer .ytSpecButtonShapeNextButtonTextContent, ytmusic-subscribe-button-renderer span',
-                'color: #cc0029'],
-            ['ytmusic-subscribe-button-renderer button, ytmusic-subscribe-button-renderer yt-button-shape',
-                'box-shadow: inset 0 0 0 1px #cc0029'],
+            // Artist Subscribe button — the one red call to action in the artist header. Dark
+            // mode draws it as red text + red outline on a black page; a thin red outline on the
+            // light page read weak (and painting the ring on the square yt-button-shape wrapper
+            // too gave it a second, rectangular outline). Light makes it a FILLED Red Ink pill
+            // with white text: white on #cc0029 is ~5.6:1 (AA for this 14px label; white on brand
+            // #ff0033 is only ~4:1). Unsubscribed only — once subscribed it steps down to the
+            // tonal role so a red fill never reads as "still to do". Scoped to the renderer so
+            // nothing else reddens. `:not(#ytm-x)` on the button: a scanner-emitted Outline-class
+            // border rule otherwise out-specifies the fill rule and leaves a grey hairline.
+            ['ytmusic-subscribe-button-renderer:not([is-subscribed]) button:not(#ytm-x)',
+                'background-color: #cc0029; border-color: transparent; box-shadow: none'],
+            ['ytmusic-subscribe-button-renderer:not([is-subscribed]) yt-formatted-string, ytmusic-subscribe-button-renderer:not([is-subscribed]) .ytSpecButtonShapeNextButtonTextContent, ytmusic-subscribe-button-renderer:not([is-subscribed]) span',
+                'color: #ffffff'],
+            // NOT OBSERVED LIVE: the fixture has no subscribed artist; checked with the
+            // attribute set synthetically (light-elements.spec).
+            ['ytmusic-subscribe-button-renderer[is-subscribed] button:not(#ytm-x)',
+                'background-color: rgba(0,0,0,0.08); border-color: transparent; box-shadow: none'],
+            ['ytmusic-subscribe-button-renderer[is-subscribed] yt-formatted-string, ytmusic-subscribe-button-renderer[is-subscribed] .ytSpecButtonShapeNextButtonTextContent, ytmusic-subscribe-button-renderer[is-subscribed] span',
+                'color: rgb(82,82,82)'],
         ];
 
         // Keyboard focus rings — WCAG 2.4.7 (Focus Visible). YT's focus relies on
@@ -811,8 +832,12 @@ enum LightThemeEngine {
             }
             return '';
         }
+        // A rule that styles the document root itself: html, :root or body, optionally with
+        // attribute qualifiers (`html[music-web-color-migration]`, `html[dark]`).
+        const ROOT_SEL = /^(?:html|:root|body)(?:\[[^\]]*\])*$/;
         function scan() {
             const tokens = {};
+            const rootTokens = {};
             const selFixes = {};   // scoped selector -> ["prop: inverted", ...]
             const sheets = [];
             for (const sheet of document.styleSheets) {
@@ -833,13 +858,23 @@ enum LightThemeEngine {
                 if (!rules) continue;
                 for (const rule of rules) {
                     if (!rule.style) continue;
+                    // A root-scoped definition (`html`, `html[music-web-color-migration]`, :root,
+                    // body) is the token's real value and replaces a component-scoped one seen
+                    // earlier. First-seen-wins let YT's sidebar drag-and-drop rule
+                    // (`.ytmusic-drop-active … { --ytmusic-text-primary: #aaa }`) set the page-wide
+                    // primary text to invert(#aaa) = #555, so every title read as secondary grey.
+                    const isRoot = !!rule.selectorText && ROOT_SEL.test(rule.selectorText.trim());
                     for (const prop of rule.style) {
                         // Whole YouTube token universe: --ytmusic-*, --yt-endpoint-*,
                         // --yt-sys-color-*, --yt-spec-*. Links etc. live in --yt-*.
-                        if (!isThemeToken(prop) || prop in tokens) continue;
+                        if (!isThemeToken(prop)) continue;
+                        if (prop in tokens && !(isRoot && !rootTokens[prop])) continue;
                         const val = resolveHashed(rule.style.getPropertyValue(prop).trim(), hashed);
                         // Concrete colors AND gradient-valued tokens (overlay/immersive gradients).
-                        if (toRGB(val) || (hasGradient(val) && hasColor(val))) tokens[prop] = val;
+                        if (toRGB(val) || (hasGradient(val) && hasColor(val))) {
+                            tokens[prop] = val;
+                            if (isRoot) rootTokens[prop] = true;
+                        }
                     }
                     if (!rule.selectorText) continue;
                     const decls = [];
