@@ -959,7 +959,33 @@ enum LightThemeEngine {
 
         let styleEl = null;
         let knownTokens = 0, knownSel = 0, knownDecls = 0;
+        // Cheap "did YouTube's CSS change?" check, run before the full scan. scan() walks every
+        // rule of every sheet (~13k rules, ~100ms in WebKit) and used to run on EVERY tick —
+        // up to every 300ms through a page change's mutation burst, in dark mode too — though
+        // almost every tick found nothing new (measured: 28-47 scans over 6 page changes,
+        // 1.8-4.9s of main thread). Fingerprint = each sheet's identity + its top-level rule
+        // count: YT adds CSS by appending sheets or streaming rules INTO a sheet (both change a
+        // count), and a <style> whose text is replaced yields a NEW sheet object (new id) even
+        // at an equal count. Our own output sheet is excluded, as in scan().
+        const sheetIds = new WeakMap();
+        let nextSheetId = 1, lastSheetPrint = '', scanCount = 0;
+        function sheetPrint() {
+            let print = '';
+            for (const sheet of document.styleSheets) {
+                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                let id = sheetIds.get(sheet);
+                if (!id) { id = nextSheetId++; sheetIds.set(sheet, id); }
+                let n = -1;
+                try { n = sheet.cssRules ? sheet.cssRules.length : -1; } catch (e) { /* cross-origin */ }
+                print += id + ':' + n + ',';
+            }
+            return print;
+        }
         function build() {
+            const print = sheetPrint();
+            if (print === lastSheetPrint) return false;   // no CSS added or swapped since the last scan
+            lastSheetPrint = print;
+            scanCount++;
             const found = scan();
             const names = Object.keys(found.tokens);
             const selN = Object.keys(found.selFixes).length;
@@ -1505,14 +1531,15 @@ enum LightThemeEngine {
                 surfaceBorders: surfFixedEls.size,
                 bgFixes: bgFixedEls.size,
                 auditRuns: auditCount,   // how many full audits have run (backoff makes this grow slower once stable)
+                scans: scanCount,        // full stylesheet scans (skipped while the CSS fingerprint is unchanged)
                 stable: stableAudits     // consecutive clean audits banked toward the backoff threshold
             };
         };
 
         // ---------- scheduling: rebuild on DOM settle, re-audit, re-pin ----------
-        // build() always runs (its own grew-guard skips the expensive CSS rebuild when
-        // no new tokens appeared) — YT streams rules INTO existing stylesheets after
-        // their count stabilises, so gating on styleSheets.length misses them.
+        // build() runs every tick but returns at once unless the CSS fingerprint changed
+        // (sheet identity + per-sheet rule count, so rules streamed INTO an existing sheet
+        // still count); then its grew-guard skips the rebuild when no new tokens appeared.
         let pending = 0;
         let surfTick = 0;
         // Run each step independently: a throw in one pin must NOT stop the others
@@ -1527,6 +1554,8 @@ enum LightThemeEngine {
         // (new lazily-loaded CSS = possibly un-themed content) re-arms full cadence at
         // once, so late drift is still caught immediately, not BACKOFF ticks later.
         const STABLE_AFTER = 6, BACKOFF = 6;
+        const QUIET_MS = 400, MAX_DEFER_MS = 1500;
+        let auditDue = false, deferSince = 0, deferTimer = 0, lastAdd = 0;
         let lastHref = location.href, lastRun = 0;
         function tick() {
             lastRun = Date.now();
@@ -1544,10 +1573,24 @@ enum LightThemeEngine {
             safe(pinLogo);
             if (grew) stableAudits = 0;   // new styled content arrived → audit at full cadence
             auditTick++;
-            if (stableAudits < STABLE_AFTER || auditTick % BACKOFF === 0) {
-                safe(audit);
-                if (++surfTick % 3 === 0) safe(auditSurfaces);   // throttle the full-DOM surface scan
+            if (stableAudits < STABLE_AFTER || auditTick % BACKOFF === 0) auditDue = true;
+            if (!auditDue) return;
+            // The two audits walk the whole DOM with getComputedStyle (~1-2s of main thread across
+            // a page change). Running them mid-burst audits half-built content and blocks the
+            // clicks/scrolls the user is making while the page lands. So hold them until nodes
+            // stop arriving for QUIET_MS (a trailing tick is armed for that moment), but never
+            // longer than MAX_DEFER_MS, so a page that streams content continuously still gets
+            // audited. The declarative sheet (build) still themes new content immediately; only
+            // the inline long-tail fixes wait.
+            const now = Date.now(), sinceAdd = now - lastAdd;
+            if (sinceAdd < QUIET_MS && (!deferSince || now - deferSince < MAX_DEFER_MS)) {
+                if (!deferSince) deferSince = now;
+                if (!deferTimer) deferTimer = setTimeout(() => { deferTimer = 0; tick(); }, QUIET_MS - sinceAdd + 20);
+                return;
             }
+            auditDue = false; deferSince = 0;
+            safe(audit);
+            if (++surfTick % 3 === 0) safe(auditSurfaces);   // throttle the full-DOM surface scan
         }
         // THROTTLE, not debounce. YT streams a page's content in over 1-2s as a burst of
         // mutations; a pure debounce (reset-timer-on-every-mutation) never fires until the
@@ -1580,7 +1623,7 @@ enum LightThemeEngine {
             // content that reuses existing CSS (so build() doesn't grow) would wait up to
             // BACKOFF ticks to get themed — long enough to read as light text on scroll.
             new MutationObserver((muts) => {
-                for (const m of muts) { if (m.addedNodes && m.addedNodes.length) { stableAudits = 0; break; } }
+                for (const m of muts) { if (m.addedNodes && m.addedNodes.length) { stableAudits = 0; lastAdd = Date.now(); break; } }
                 schedule();
             }).observe(document.documentElement, { childList: true, subtree: true });
             // A few eager early passes during initial load, then rely on the observer.
