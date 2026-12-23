@@ -294,3 +294,24 @@ test('tonal buttons are a ring-free translucent fill', async ({ page }, info) =>
   const wrong = tonal.filter((t) => t.bg !== 'rgba(0, 0, 0, 0.08)' || t.shadow !== 'none');
   expect(wrong, 'tonal buttons with a different fill or a ring').toEqual([]);
 });
+
+// Responsiveness (Dec 2026): the full stylesheet scan (~13k rules, ~100ms) used to run on every
+// tick through a page change's mutation burst — 28-47 scans over 6 clicks — though the CSS had
+// not changed. The scan now waits for a CSS fingerprint change. A page change that reuses loaded
+// CSS should trigger almost no scans, and the deferred audits must still run once it lands.
+test('SPA navigation does not rescan unchanged CSS, and still audits the new page', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'audits only run in light');
+  await open(page, 'home', 'light', 'ytmusic-guide-entry-renderer');
+  await page.waitForTimeout(3000);
+  const before = await page.evaluate(() => window.__ytmReport());
+  for (const label of ['Explore', 'Home', 'Explore', 'Home']) {
+    await page.locator('ytmusic-guide-entry-renderer', { hasText: label }).first().click();
+    await page.waitForTimeout(2500);
+  }
+  const after = await page.evaluate(() => window.__ytmReport());
+  // Scans fire only when CSS is added or swapped; returning to already-visited pages adds little.
+  // Before the fix this was one scan per tick (~25+ for these four clicks).
+  expect(after.scans - before.scans, 'stylesheet scans across 4 page changes').toBeLessThan(10);
+  expect(after.auditRuns, 'audits still run after page changes').toBeGreaterThan(before.auditRuns);
+  expect(after.coverage, 'contrast coverage after navigating').toBeGreaterThan(0.9);
+});
