@@ -538,16 +538,18 @@ enum LightThemeEngine {
             //      pill for exactly this reason). Give it an opaque light fill so it reads on any
             //      backdrop — matches YT's own light-theme search box.
             //  (3) State-scoped. Below ~936px YT collapses search to a bare icon button
-            //      (`[is-mobile-view]`) until it's clicked open (`[opened]`). Dark shows that
+            //      (`[is-mobile-view]`) until it's clicked open (`[opened]`) or holds a query
+            //      (`[has-query]`, which stays expanded after the suggestions close; YT's own CSS
+            //      keys the collapsed state on both). Dark shows that
             //      icon with no fill, but an unscoped fill painted it as a grey rounded square.
             //      So the pill fill and hairline go only on the EXPANDED pill, and the collapsed
             //      icon stays bare. This rule owns the hairline, and auditSurfaces() skips the
             //      search box: an inline border the audit stamped on the wide pill used to
             //      survive a resize down onto the collapsed icon.
             ['ytmusic-search-box .search-container', 'border-radius: 8px'],
-            ['ytmusic-search-box:not([is-mobile-view]) .search-box, ytmusic-search-box[opened] .search-box',
+            ['ytmusic-search-box:not([is-mobile-view]) .search-box, ytmusic-search-box[opened] .search-box, ytmusic-search-box[has-query] .search-box',
                 'background-color: rgb(233,233,233); border: 1px solid rgba(0,0,0,0.12)'],
-            ['ytmusic-search-box[is-mobile-view]:not([opened]) .search-box',
+            ['ytmusic-search-box[is-mobile-view]:not([opened]):not([has-query]) .search-box',
                 'background-color: transparent; border-color: transparent'],
             // Player-bar tonal buttons (play/pause, mute, ⋮) use YT's "Overlay" variant, which
             // puts `filter: drop-shadow(0 0 1px rgba(0,0,0,.8))` on the glyph. It's a halo for a

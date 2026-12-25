@@ -335,6 +335,12 @@ test('collapsed search icon is bare; the expanded pill keeps its fill', async ({
   await page.locator('ytmusic-search-box').click();
   await page.waitForFunction(() => document.querySelector('ytmusic-search-box').hasAttribute('opened'), null, { timeout: 10_000 });
   expect((await box()).bg, 'opened (narrow) pill gets its fill back').toBe('rgb(233, 233, 233)');
+  // A query keeps the field expanded after the suggestions close ([has-query] without [opened]);
+  // YT's own CSS treats that as expanded too, so the fill must stay.
+  await page.keyboard.type('nova', { delay: 30 });
+  await page.mouse.click(5, 400);   // blur: closes the suggestions, keeps the query
+  await page.waitForFunction(() => { const sb = document.querySelector('ytmusic-search-box'); return sb.hasAttribute('has-query') && !sb.hasAttribute('opened'); }, null, { timeout: 10_000 });
+  expect((await box()).bg, 'narrow field holding a query keeps its fill').toBe('rgb(233, 233, 233)');
 });
 
 // Player-bar tonal buttons use YT's "Overlay" variant, whose glyph carries a 1px black
@@ -370,18 +376,36 @@ test('volume popup reads in light: dark thumb and track on the menu surface', as
   await popup.waitFor({ state: 'visible', timeout: 5000 });
   await page.waitForTimeout(400);
   expect(await popup.evaluate((p) => getComputedStyle(p).backgroundColor), 'popup surface').toBe('rgb(250, 250, 250)');
+  // Pin the slider to 50% so the thumb sits mid-track. The filled track runs below it (the slider
+  // is vertical, filled from the bottom) and the unfilled track runs above. Sample each one on its own.
+  await page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup input#slider').evaluate((el) => {
+    el.value = 50; el.style.setProperty('--yt-slider-shape-gradient-percent', '50%');
+  });
+  await page.waitForTimeout(200);
+  const geo = await page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup input#slider').evaluate((el) => {
+    const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, top: r.top, bottom: r.bottom };
+  });
   const b = await popup.boundingBox();
   const png = (await page.screenshot({ clip: b })).toString('base64');
-  // Decode in-page; sample the centre column (track + thumb) against the popup's own edge.
-  const lum = await page.evaluate(async (data) => {
+  const lum = await page.evaluate(async ({ data, geo, b }) => {
     const img = await createImageBitmap(await (await fetch('data:image/png;base64,' + data)).blob());
+    const sx = img.width / b.width;   // screenshot px per CSS px
     const c = new OffscreenCanvas(img.width, img.height); const g = c.getContext('2d'); g.drawImage(img, 0, 0);
-    const px = (x, y) => { const d = g.getImageData(Math.round(x), Math.round(y), 1, 1).data; return (d[0] + d[1] + d[2]) / 3; };
-    let minCentre = 255; for (let y = img.height * 0.15; y < img.height * 0.85; y++) minCentre = Math.min(minCentre, px(img.width / 2, y));
-    return { minCentre, edge: px(img.width / 2, img.height * 0.06) };
-  }, png);
-  expect(lum.edge, 'popup edge is a light surface').toBeGreaterThan(200);
-  expect(lum.minCentre, 'slider thumb/track is dark ink').toBeLessThan(80);
+    const px = (x, y) => { const d = g.getImageData(Math.round((x - b.x) * sx), Math.round((y - b.y) * sx), 1, 1).data; return (d[0] + d[1] + d[2]) / 3; };
+    // Darkest pixel across a small horizontal span, so a 2px line is found despite antialiasing.
+    const minAcross = (y) => { let m = 255; for (let dx = -3; dx <= 3; dx += 0.5) m = Math.min(m, px(geo.x + dx, y)); return m; };
+    // Thumb: average over a 6x6 box at the middle (a 20px disc), not a single pixel.
+    const mid = (geo.top + geo.bottom) / 2; let sum = 0, n = 0;
+    for (let dx = -3; dx <= 3; dx++) for (let dy = -3; dy <= 3; dy++) { sum += px(geo.x + dx, mid + dy); n++; }
+    const span = geo.bottom - geo.top;
+    return { thumb: sum / n, filled: minAcross(geo.top + span * 0.82), unfilled: minAcross(geo.top + span * 0.18), surface: px(b.x + 6, b.y + b.height / 2) };
+  }, { data: png, geo, b });
+  const note = JSON.stringify(lum);
+  expect(lum.surface, `popup surface is light ${note}`).toBeGreaterThan(230);
+  expect(lum.thumb, `thumb is dark ink ${note}`).toBeLessThan(60);
+  expect(lum.filled, `filled track is dark ink ${note}`).toBeLessThan(80);
+  expect(lum.unfilled, `unfilled track is visible but lighter than the filled track ${note}`).toBeGreaterThan(lum.filled + 30);
+  expect(lum.unfilled, `unfilled track still shows on the surface ${note}`).toBeLessThan(lum.surface - 20);
 });
 
 // Album track rows swap the number for a play button on hover. YT colours its glyph INLINE white

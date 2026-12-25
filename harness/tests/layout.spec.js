@@ -24,6 +24,7 @@ async function home(page) {
   await page.waitForSelector('ytmusic-chip-cloud-chip-renderer', { state: 'attached', timeout: 20_000 });
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
   await page.waitForTimeout(1500);
+  expect(await page.evaluate(() => !!document.getElementById('ytm-app-css')), 'app CSS injected').toBe(true);
 }
 
 const measure = (page) => page.evaluate(() => {
@@ -35,8 +36,10 @@ const measure = (page) => page.evaluate(() => {
   const card = [...items.children].find((c) => c.getBoundingClientRect().width > 0);
   const chips = document.querySelector('iron-selector#chips');
   const chip = chips.querySelector('ytmusic-chip-cloud-chip-renderer');
+  // The content column, measured independently of the rows under test: the shelf header stays on it.
+  const header = shelf.querySelector('ytmusic-carousel-shelf-basic-header-renderer');
   const R = (e) => e.getBoundingClientRect();
-  return { vw, itemsRight: Math.round(R(items).right), chipsRight: Math.round(R(chips).right), cardLeft: Math.round(R(card).left), chipLeft: Math.round(R(chip).left) };
+  return { vw, itemsRight: Math.round(R(items).right), chipsRight: Math.round(R(chips).right), cardLeft: Math.round(R(card).left), chipLeft: Math.round(R(chip).left), colLeft: Math.round(R(header).left) };
 });
 
 for (const width of [900, 1280, 1800]) {
@@ -47,7 +50,8 @@ for (const width of [900, 1280, 1800]) {
     const note = JSON.stringify(m);
     expect(Math.abs(m.itemsRight - m.vw), `carousel reaches the window edge (inside the scrollbar) ${note}`).toBeLessThanOrEqual(1);
     expect(Math.abs(m.chipsRight - m.vw), `chip row reaches the window edge (inside the scrollbar) ${note}`).toBeLessThanOrEqual(1);
-    expect(Math.abs(m.chipLeft - m.cardLeft), `first chip and first card share the column ${note}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(m.cardLeft - m.colLeft), `first card starts on the content column ${note}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(m.chipLeft - m.colLeft), `first chip starts on the content column ${note}`).toBeLessThanOrEqual(1);
   });
 }
 
@@ -56,7 +60,8 @@ test('carousel arrow paging still lands the first card on the column', async ({ 
   await home(page);
   const shelf = page.locator('ytmusic-carousel-shelf-renderer').filter({ has: page.locator('#next-items-button') }).first();
   test.skip(!(await shelf.count()), 'no pageable carousel on this page');
-  const col = await shelf.evaluate((s) => { const i = s.querySelector('#items'); return Math.round(i.getBoundingClientRect().left + parseFloat(getComputedStyle(i).paddingLeft)); });
+  // The column comes from the shelf header, not from the padding under test.
+  const col = await shelf.evaluate((s) => Math.round(s.querySelector('ytmusic-carousel-shelf-basic-header-renderer').getBoundingClientRect().left));
   await shelf.locator('#next-items-button').first().click({ force: true });
   await page.waitForTimeout(1200);
   const r = await shelf.evaluate((s) => {

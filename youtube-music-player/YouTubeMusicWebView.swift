@@ -237,7 +237,7 @@ struct YouTubeMusicWebView: NSViewRepresentable {
             /* Dark<->light theme crossfade (View Transitions API, driven by the light
                engine's switchMode). The UA default is a 250ms crossfade; a full-viewport
                theme fade reads better a touch slower — 400ms ease. Scoped to the engine's
-               `ytm-theme-vt` marker class (added on <html> only around OUR transition) so we
+               ytm-theme-vt marker class (added on <html> only around OUR transition) so we
                never restyle a view transition other page code might run; plays both ways. */
             html.ytm-theme-vt::view-transition-old(root),
             html.ytm-theme-vt::view-transition-new(root) {
@@ -284,10 +284,16 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 scroll-padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
             }
         """
+        // Embed the CSS as a JSON string literal, never raw inside a JS template literal: a
+        // backtick or `${` anywhere in the CSS (a comment was enough) ends the template early, the
+        // script throws a SyntaxError, and none of this CSS ever applied. JSON-encoding a String
+        // yields a valid JS string literal whatever the CSS contains.
+        let cssLiteral = (try? JSONEncoder().encode(css)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
         let cssJs = """
             (function() {
                 var style = document.createElement('style');
-                style.textContent = `\(css)`;
+                style.id = 'ytm-app-css';
+                style.textContent = \(cssLiteral);
                 document.documentElement.appendChild(style);
             })();
         """
