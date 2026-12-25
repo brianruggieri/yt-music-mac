@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { loadEngineScript } from '../lib/engine.js';
 import { BASE, SCREENS, liveSkip } from '../screens.js';
-import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC, LIVE_PLAYER_SKIP } from '../lib/player-mock.js';
+import { PLAYER_BAR_SELECTOR, PLAYER_BAR_DESC, LIVE_PLAYER_SKIP, gotoPlayer } from '../lib/player-mock.js';
 import { installFixture, annotateArm, assertFixtureRoute } from '../fixtures/fixture.mjs';
 
 const ENGINE = loadEngineScript();
@@ -210,7 +210,7 @@ for (const name of ['player-video', 'player-visualizer']) {
       };
     });
     const note = JSON.stringify(r);
-    const RED = 'rgb(204, 0, 41)', GREY = 'rgb(82, 82, 82)', INK = 'rgb(20, 20, 20)';
+    const RED = 'rgb(183, 0, 36)', GREY = 'rgb(82, 82, 82)', INK = 'rgb(20, 20, 20)';
     expect(r.title.length, `${r.kind}: title found ${note}`).toBeGreaterThan(0);
     expect(r.byline.length, `${r.kind}: byline found ${note}`).toBeGreaterThan(0);
     expect(r.links.length, `${r.kind}: at least one byline link ${note}`).toBeGreaterThan(0);
@@ -219,18 +219,13 @@ for (const name of ['player-video', 'player-visualizer']) {
       expect(r.titleText.length, `title text span found ${note}`).toBeGreaterThan(0);
       expect(r.thumbHosts.sort(), `both like and dislike present ${note}`).toEqual(['dislike-button-view-model', 'like-button-view-model']);
     }
-    // Title colour. The red rule (Red Ink #cc0029) must WIN on the title container (proves it beats
-    // the engine's black inversion by specificity) — asserted where the container is not itself the
-    // painted text (the new bar: div.ytmusicTrackInfoTitle > span.ytAttributedStringHost). The PAINTED
-    // text is not exactly #cc0029: the bar band is #dedede and #cc0029 on it is 4.34:1 (< 4.5), so the
-    // inline contrast audit darkens it (observed rgb(145, 0, 29), 7.03:1) — on BOTH bars (on the old bar
-    // the container IS the painted element). Rule: still red, and >= 4.5:1 (checked below).
+    // Title colour. The title uses Bar Red Ink #b70024, tuned for the #dedede bar: 5.1:1, so the
+    // inline contrast audit leaves it alone and the PAINTED text is exactly the designed colour on
+    // both bars. (Red Ink #cc0029 was 4.34:1 there; the audit rewrote it to a 7:1 maroon,
+    // rgb(145, 0, 29).) On the new bar the container is asserted too, which proves the rule beats
+    // the engine's black inversion by specificity.
     if (r.kind === 'ytmusic-miniplayer') for (const t of r.title) expect(t.color, `${r.kind} title container ${note}`).toBe(RED);
-    for (const t of (r.titleText.length ? r.titleText : r.title)) {
-      const [R, G, B] = t.color.match(/[\d.]+/g).map(Number);
-      // R >= 100 is an absolute floor: the ratio test alone passes rgb(0,0,0) / near-black.
-      expect(R >= 100 && R >= 2 * G && R >= 2 * B, `${r.kind} painted title still red (observed ${t.color}) ${note}`).toBe(true);
-    }
+    for (const t of (r.titleText.length ? r.titleText : r.title)) expect(t.color, `${r.kind} painted title is Bar Red Ink, not audit-darkened ${note}`).toBe(RED);
     for (const t of [...r.byline, ...r.links]) expect(t.color, `${r.kind} byline/link ${note}`).toBe(GREY);
     for (const t of r.thumbs) expect(t.color, `${r.kind} thumb ${t.host} ${t.el} ${note}`).toBe(INK);
     for (const t of [...(r.titleText.length ? r.titleText : r.title), ...r.byline, ...r.links]) expect(t.ratio, `${r.kind} text contrast ${note}`).toBeGreaterThanOrEqual(4.5);
@@ -314,4 +309,118 @@ test('SPA navigation does not rescan unchanged CSS, and still audits the new pag
   expect(after.scans - before.scans, 'stylesheet scans across 4 page changes').toBeLessThan(10);
   expect(after.auditRuns, 'audits still run after page changes').toBeGreaterThan(before.auditRuns);
   expect(after.coverage, 'contrast coverage after navigating').toBeGreaterThan(0.9);
+});
+
+// Collapsed search (Dec 2026). Below ~936px YT shows search as a bare icon (`[is-mobile-view]`)
+// until it is opened. Light used to paint the expanded pill's grey fill onto that icon (a grey
+// square), and auditSurfaces() stamped an inline hairline on the wide pill that survived a resize
+// down to the icon. Load WIDE first, then shrink, so a leftover stamp would show.
+test('collapsed search icon is bare; the expanded pill keeps its fill', async ({ page }, info) => {
+  test.skip(info.project.name !== 'light', 'the engine is inert in dark — nothing to gate');
+  await open(page, 'home', 'light', 'ytmusic-search-box .search-box');
+  const box = () => page.evaluate(() => {
+    const sb = document.querySelector('ytmusic-search-box');
+    const s = getComputedStyle(sb.querySelector('.search-box'));
+    return { mobile: sb.hasAttribute('is-mobile-view'), opened: sb.hasAttribute('opened'), bg: s.backgroundColor, border: s.borderTopWidth + ' ' + s.borderTopColor };
+  });
+  const wide = await box();
+  expect(wide.mobile, 'search is expanded at 1280px').toBe(false);
+  expect(wide.bg, 'expanded pill fill').toBe('rgb(233, 233, 233)');
+  await page.setViewportSize({ width: 760, height: 800 });
+  await page.waitForFunction(() => document.querySelector('ytmusic-search-box').hasAttribute('is-mobile-view'), null, { timeout: 10_000 });
+  await page.waitForTimeout(2500);   // let a few audit ticks run at the narrow width
+  const narrow = await box();
+  expect(narrow.bg, 'collapsed icon has no fill').toBe('rgba(0, 0, 0, 0)');
+  expect(narrow.border, 'collapsed icon has no hairline').toMatch(/^0px |rgba\(0, 0, 0, 0\)$/);
+  await page.locator('ytmusic-search-box').click();
+  await page.waitForFunction(() => document.querySelector('ytmusic-search-box').hasAttribute('opened'), null, { timeout: 10_000 });
+  expect((await box()).bg, 'opened (narrow) pill gets its fill back').toBe('rgb(233, 233, 233)');
+  // A query keeps the field expanded after the suggestions close ([has-query] without [opened]);
+  // YT's own CSS treats that as expanded too, so the fill must stay.
+  await page.keyboard.type('nova', { delay: 30 });
+  await page.mouse.click(5, 400);   // blur: closes the suggestions, keeps the query
+  await page.waitForFunction(() => { const sb = document.querySelector('ytmusic-search-box'); return sb.hasAttribute('has-query') && !sb.hasAttribute('opened'); }, null, { timeout: 10_000 });
+  expect((await box()).bg, 'narrow field holding a query keeps its fill').toBe('rgb(233, 233, 233)');
+});
+
+// Player-bar tonal buttons use YT's "Overlay" variant, whose glyph carries a 1px black
+// drop-shadow meant for white icons over art. On light it made the black mute / ⋮ / play glyphs
+// read double-bold (too small a change for the 0.03 screenshot gate).
+test('player-bar tonal glyphs carry no dark halo in light', async ({ page }, info) => {
+  test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
+  await gotoPlayer(page, BASE);
+  const icons = await page.evaluate((sel) => [...document.querySelectorAll(sel)].flatMap((bar) =>
+    [...bar.querySelectorAll('.ytSpecButtonShapeNextTonal .ytSpecButtonShapeNextIcon')].map((i) => ({
+      label: i.closest('button').getAttribute('aria-label'), filter: getComputedStyle(i).filter }))), PLAYER_BAR_SELECTOR);
+  expect(icons.length, `tonal icon buttons in ${PLAYER_BAR_DESC}`).toBeGreaterThan(1);
+  if (info.project.name === 'light') {
+    expect(icons.filter((i) => i.filter !== 'none'), 'glyphs still haloed').toEqual([]);
+  } else {
+    // Dark is YT's own look: the halo stays (proves the fix is light-scoped).
+    expect(icons.some((i) => i.filter.includes('drop-shadow')), 'dark keeps YT\'s halo').toBe(true);
+  }
+});
+
+// Volume popup (opens on hover). Its track and thumb live on ::-webkit-slider-* pseudo-elements
+// the scanner can't re-theme, so light showed a white thumb on a white track. Computed style on
+// those pseudos isn't readable, so sample pixels: the thumb (top of a 100% slider) must be dark
+// on light, and the popup must sit on the menu surface.
+test('volume popup reads in light: dark thumb and track on the menu surface', async ({ page }, info) => {
+  test.skip(!!LIVE_PLAYER_SKIP, LIVE_PLAYER_SKIP);
+  test.skip(info.project.name !== 'light', 'dark is YT\'s own popup');
+  await gotoPlayer(page, BASE);
+  const wrap = page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumeWrapper').first();
+  test.skip(!(await wrap.count()), 'this bar has no hover volume popup');
+  await wrap.hover();
+  const popup = page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup').first();
+  await popup.waitFor({ state: 'visible', timeout: 5000 });
+  await page.waitForTimeout(400);
+  expect(await popup.evaluate((p) => getComputedStyle(p).backgroundColor), 'popup surface').toBe('rgb(250, 250, 250)');
+  // Pin the slider to 50% so the thumb sits mid-track. The filled track runs below it (the slider
+  // is vertical, filled from the bottom) and the unfilled track runs above. Sample each one on its own.
+  await page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup input#slider').evaluate((el) => {
+    el.value = 50; el.style.setProperty('--yt-slider-shape-gradient-percent', '50%');
+  });
+  await page.waitForTimeout(200);
+  const geo = await page.locator('ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup input#slider').evaluate((el) => {
+    const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, top: r.top, bottom: r.bottom };
+  });
+  const b = await popup.boundingBox();
+  const png = (await page.screenshot({ clip: b })).toString('base64');
+  const lum = await page.evaluate(async ({ data, geo, b }) => {
+    const img = await createImageBitmap(await (await fetch('data:image/png;base64,' + data)).blob());
+    const sx = img.width / b.width;   // screenshot px per CSS px
+    const c = new OffscreenCanvas(img.width, img.height); const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+    const px = (x, y) => { const d = g.getImageData(Math.round((x - b.x) * sx), Math.round((y - b.y) * sx), 1, 1).data; return (d[0] + d[1] + d[2]) / 3; };
+    // Darkest pixel across a small horizontal span, so a 2px line is found despite antialiasing.
+    const minAcross = (y) => { let m = 255; for (let dx = -3; dx <= 3; dx += 0.5) m = Math.min(m, px(geo.x + dx, y)); return m; };
+    // Thumb: average over a 6x6 box at the middle (a 20px disc), not a single pixel.
+    const mid = (geo.top + geo.bottom) / 2; let sum = 0, n = 0;
+    for (let dx = -3; dx <= 3; dx++) for (let dy = -3; dy <= 3; dy++) { sum += px(geo.x + dx, mid + dy); n++; }
+    const span = geo.bottom - geo.top;
+    return { thumb: sum / n, filled: minAcross(geo.top + span * 0.82), unfilled: minAcross(geo.top + span * 0.18), surface: px(b.x + 6, b.y + b.height / 2) };
+  }, { data: png, geo, b });
+  const note = JSON.stringify(lum);
+  expect(lum.surface, `popup surface is light ${note}`).toBeGreaterThan(230);
+  expect(lum.thumb, `thumb is dark ink ${note}`).toBeLessThan(60);
+  expect(lum.filled, `filled track is dark ink ${note}`).toBeLessThan(80);
+  expect(lum.unfilled, `unfilled track is visible but lighter than the filled track ${note}`).toBeGreaterThan(lum.filled + 30);
+  expect(lum.unfilled, `unfilled track still shows on the surface ${note}`).toBeLessThan(lum.surface - 20);
+});
+
+// Album track rows swap the number for a play button on hover. YT colours its glyph INLINE white
+// (it's built to sit over a thumbnail), and album rows have no thumbnail, so on light it was a
+// white triangle on a near-white row.
+test('album row hover play button is dark ink on light', async ({ page }, info) => {
+  await open(page, 'album-detail', info.project.name, 'ytmusic-responsive-list-item-renderer[is-album-detail-page]');
+  const row = page.locator('ytmusic-responsive-list-item-renderer[is-album-detail-page]').nth(1);
+  await row.scrollIntoViewIfNeeded();
+  const bb = await row.boundingBox();
+  await page.mouse.move(bb.x + bb.width / 2, bb.y + bb.height / 2);
+  await page.waitForTimeout(600);
+  // The PAINTED path, not a wrapper: an earlier version read the yt-icon wrapper, which was dark
+  // while the svg inside stayed white.
+  const fill = await row.evaluate((r) => { const p = r.querySelector('ytmusic-play-button-renderer svg path'); return p && getComputedStyle(p).fill; });
+  expect(fill, 'play glyph path found').toBeTruthy();
+  expect(fill, 'painted play glyph colour').toBe(info.project.name === 'light' ? 'rgb(3, 3, 3)' : 'rgb(255, 255, 255)');
 });

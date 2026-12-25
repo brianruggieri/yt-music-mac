@@ -237,18 +237,63 @@ struct YouTubeMusicWebView: NSViewRepresentable {
             /* Dark<->light theme crossfade (View Transitions API, driven by the light
                engine's switchMode). The UA default is a 250ms crossfade; a full-viewport
                theme fade reads better a touch slower — 400ms ease. Scoped to the engine's
-               `ytm-theme-vt` marker class (added on <html> only around OUR transition) so we
+               ytm-theme-vt marker class (added on <html> only around OUR transition) so we
                never restyle a view transition other page code might run; plays both ways. */
             html.ytm-theme-vt::view-transition-old(root),
             html.ytm-theme-vt::view-transition-new(root) {
                 animation-duration: 400ms;
                 animation-timing-function: ease;
             }
+            /* Full-bleed rows at every width, in both themes. YT only bleeds carousels below
+               936px (#items goes 100% wide with a 56px content inset). Above that it clips them
+               at the content column. The mood chip row never bleeds: it stays boxed in the
+               column (max-width: content-width; margin: 0 auto). So the chips clipped 56px
+               short of the carousels on narrow windows, and the edges looked inconsistent
+               across widths. Instead, every row takes the full section width and scrolls to
+               the window edge. Its first item stays on the content column via an inline
+               padding of (row width - content width) / 2, which is exactly YT's own 56px inset
+               below 936px. Headers and carousel arrows are separate elements and stay on the
+               column. Scoped to browse pages (home, explore, artist, album, library); the
+               player page's related tab has its own layout. */
+            ytmusic-browse-response ytmusic-carousel {
+                --ytmusic-carousel-content-inset: 0px !important;
+            }
+            ytmusic-browse-response ytmusic-carousel #items.ytmusic-carousel {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-snap-type: x mandatory !important;
+            }
+            /* YT's arrow buttons page by item positions measured without our padding, which
+               left the first card 70-100px off the column after a click. Snapping each card's
+               start edge to the scroll-padding re-aligns it after any scroll (arrow, trackpad
+               or keyboard), the way stock YT lands. */
+            ytmusic-browse-response ytmusic-carousel #items.ytmusic-carousel > * {
+                scroll-snap-align: start !important;
+            }
+            ytmusic-browse-response ytmusic-chip-cloud-renderer.ytmusic-section-list-renderer {
+                max-width: none !important;
+                margin: 0 !important;
+            }
+            ytmusic-browse-response ytmusic-chip-cloud-renderer.ytmusic-section-list-renderer iron-selector#chips {
+                flex: 1 1 auto !important;
+                min-width: 0 !important;
+                box-sizing: border-box !important;
+                padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+            }
         """
+        // Embed the CSS as a JSON string literal, never raw inside a JS template literal: a
+        // backtick or `${` anywhere in the CSS (a comment was enough) ends the template early, the
+        // script throws a SyntaxError, and none of this CSS ever applied. JSON-encoding a String
+        // yields a valid JS string literal whatever the CSS contains.
+        let cssLiteral = (try? JSONEncoder().encode(css)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
         let cssJs = """
             (function() {
                 var style = document.createElement('style');
-                style.textContent = `\(css)`;
+                style.id = 'ytm-app-css';
+                style.textContent = \(cssLiteral);
                 document.documentElement.appendChild(style);
             })();
         """

@@ -47,11 +47,14 @@ by role.
 |-------|-----|-----|------------------------|
 | **YouTube Red** | `#FF0033` (`#f03`) | Brand red — the exact value in YT Music's own logo. Icons, the play-button circle, progress fill, equalizer bars, playing dot, selected-nav marker. **Non-text / large only.** | ~4:1 → OK for UI/large (≥3:1), **never body text** |
 | **Red Ink** | `#CC0029` | The text-safe red — same `#f03` hue, darkened. Any red *text*, link hover, active-tab underline, thin strokes. | **~5.3:1** → AA for all text |
+| **Bar Red Ink** | `#B70024` | Red Ink tuned for the `#DEDEDE` player bar: the now-playing title only. Same hue. | **~5.1:1** on `#DEDEDE` (Red Ink is only 4.34:1 there) |
 | White knockout | `#FFFFFF` | The triangle/glyph cut out of a red play button. | ~4:1 on `#FF0033` → OK for the large glyph |
 
 **The rule, stated once:** red text or a thin red line uses **Red Ink `#CC0029`**.
 A red shape, fill, icon, or indicator uses **YouTube Red `#FF0033`**. Both share the
-logo's `#f03` hue so every red on screen matches the wordmark. There is no third red.
+logo's `#f03` hue so every red on screen matches the wordmark. The one exception is red
+text on the darker player bar: it uses **Bar Red Ink `#B70024`**, the same hue tuned so it
+still passes AA there. Otherwise the runtime contrast audit rewrites it to a 7:1 maroon.
 Do not introduce pink/orange tints — the engine preserves hue, so red stays red
 automatically; don't fight it.
 
@@ -93,7 +96,8 @@ In light mode it appears in exactly four contexts. Everywhere else stays neutral
 ### 1. Active / playing state — "this is live"
 - Progress / scrubber **fill** → YouTube Red `#FF0033` (already brand-hued; keep it).
 - Playing-track **equalizer bars** and the **now-playing dot** → `#FF0033`.
-- Now-playing **track title text** → Red Ink `#CC0029` (it's text → text-safe red).
+- Now-playing **track title text** → Bar Red Ink `#B70024` (text on the `#DEDEDE` bar;
+  Red Ink fails AA there and the audit darkened it to maroon).
 - Selected sidebar / nav item: a **6px** `#FF0033` left marker (the label text stays
   near-black; red is the *marker*, not the *word*). 6px deliberately matches YT's own
   thicker colored-left-edge convention (its mood/genre buttons use a 6px `border-left`),
@@ -185,7 +189,7 @@ palette and accessibility machinery already exist; the red placements are the de
 | Degradation to dark | `degraded` / `lowStreak` | ✅ shipped |
 | **Play button → red circle/white glyph** | `SURFACE_FIXES`, scoped to `ytmusic-responsive-header-renderer`/`detail-header` (primary only) | ✅ `#FF0033` circle + white knockout |
 | **Selected nav item red marker** | `RED` rule on `ytmusic-guide-entry-renderer[active] tp-yt-paper-item` | ✅ 3px inset `#FF0033` left bar |
-| **Now-playing title → Red Ink** | `RED` rule, high-specificity to beat the engine's inverted title rule | ✅ `#CC0029` |
+| **Now-playing title → Bar Red Ink** | `RED` rule, high-specificity to beat the engine's inverted title rule | ✅ `#B70024` (5.1:1 on the bar) |
 | **Active tab underline / link hover → Red Ink** | `RED` rules (`tp-yt-paper-tab.iron-selected`, content-link `:hover`) | ✅ `#CC0029` |
 | Progress fill / equalizer → red | YT's brand hue survives the lightness-only invert | ✅ unchanged (already red) |
 | Context-menu icons (1.4.11) | `SURFACE_FIXES` dark-pin on `ytmusic-menu-popup-renderer` svgs | ✅ fixed white-on-`#DEDEDE` (was 1.35:1) |
