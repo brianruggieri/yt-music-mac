@@ -72,3 +72,13 @@ test('carousel arrow paging still lands the first card on the column', async ({ 
   const nearest = r.lefts.reduce((best, x) => (Math.abs(x - col) < Math.abs(best - col) ? x : best), Infinity);
   expect(Math.abs(nearest - col), `a card starts on the column (${col}) after paging: ${JSON.stringify(r.lefts)}`).toBeLessThanOrEqual(1);
 });
+
+// The light engine must not treat the app's own CSS as YT input: its --ytm-sb-* scrollbar variables
+// start with "--yt", and the scanner used to invert the light thumb to near-white.
+test('scrollbar thumb keeps the app CSS tint in each theme', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await home(page);
+  await page.waitForTimeout(1500);   // let a scan run after the app CSS is in
+  const thumb = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--ytm-sb-thumb').trim().replace(/\s+/g, ''));
+  expect(thumb).toBe(info.project.name === 'light' ? 'rgba(0,0,0,0.32)' : 'rgba(255,255,255,0.15)');
+});

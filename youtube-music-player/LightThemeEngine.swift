@@ -880,13 +880,21 @@ enum LightThemeEngine {
         // A rule that styles the document root itself: html, :root or body, optionally with
         // attribute qualifiers (`html[music-web-color-migration]`, `html[dark]`).
         const ROOT_SEL = /^(?:html|:root|body)(?:\[[^\]]*\])*$/;
+        // Our own sheets are never YT input. #ytm-light-theme is the engine's output (re-scanning it
+        // grows without bound). #ytm-app-css is the app's always-on CSS (YouTubeMusicWebView.swift);
+        // its --ytm-sb-* scrollbar variables start with "--yt", so the scanner took them for YT theme
+        // tokens and inverted the light-mode thumb to near-white (invisible on the light page).
+        function isOwnSheet(sheet) {
+            const id = sheet.ownerNode && sheet.ownerNode.id;
+            return id === 'ytm-light-theme' || id === 'ytm-app-css';
+        }
         function scan() {
             const tokens = {};
             const rootTokens = {};
             const selFixes = {};   // scoped selector -> ["prop: inverted", ...]
             const sheets = [];
             for (const sheet of document.styleSheets) {
-                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                if (isOwnSheet(sheet)) continue;
                 try { if (sheet.cssRules) sheets.push(sheet.cssRules); } catch (e) { /* cross-origin */ }
             }
             const hashed = collectHashedVars(sheets);
@@ -897,7 +905,7 @@ enum LightThemeEngine {
                 // without bound. That made build() re-run and replace the whole stylesheet
                 // every tick (a full recalc/repaint → visible icon flicker, plus a slow
                 // memory leak). Skipping it lets the counts settle and build() go quiet.
-                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                if (isOwnSheet(sheet)) continue;
                 let rules;
                 try { rules = sheet.cssRules; } catch (e) { continue; }
                 if (!rules) continue;
@@ -1017,7 +1025,7 @@ enum LightThemeEngine {
         function sheetPrint() {
             let print = '';
             for (const sheet of document.styleSheets) {
-                if (sheet.ownerNode && sheet.ownerNode.id === 'ytm-light-theme') continue;
+                if (isOwnSheet(sheet)) continue;
                 let id = sheetIds.get(sheet);
                 if (!id) { id = nextSheetId++; sheetIds.set(sheet, id); }
                 let n = -1;
