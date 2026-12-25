@@ -244,6 +244,45 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 animation-duration: 400ms;
                 animation-timing-function: ease;
             }
+            /* Full-bleed rows at every width, in both themes. YT only bleeds carousels below
+               936px (#items goes 100% wide with a 56px content inset). Above that it clips them
+               at the content column. The mood chip row never bleeds: it stays boxed in the
+               column (max-width: content-width; margin: 0 auto). So the chips clipped 56px
+               short of the carousels on narrow windows, and the edges looked inconsistent
+               across widths. Instead, every row takes the full section width and scrolls to
+               the window edge. Its first item stays on the content column via an inline
+               padding of (row width - content width) / 2, which is exactly YT's own 56px inset
+               below 936px. Headers and carousel arrows are separate elements and stay on the
+               column. Scoped to browse pages (home, explore, artist, album, library); the
+               player page's related tab has its own layout. */
+            ytmusic-browse-response ytmusic-carousel {
+                --ytmusic-carousel-content-inset: 0px !important;
+            }
+            ytmusic-browse-response ytmusic-carousel #items.ytmusic-carousel {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-snap-type: x mandatory !important;
+            }
+            /* YT's arrow buttons page by item positions measured without our padding, which
+               left the first card 70-100px off the column after a click. Snapping each card's
+               start edge to the scroll-padding re-aligns it after any scroll (arrow, trackpad
+               or keyboard), the way stock YT lands. */
+            ytmusic-browse-response ytmusic-carousel #items.ytmusic-carousel > * {
+                scroll-snap-align: start !important;
+            }
+            ytmusic-browse-response ytmusic-chip-cloud-renderer.ytmusic-section-list-renderer {
+                max-width: none !important;
+                margin: 0 !important;
+            }
+            ytmusic-browse-response ytmusic-chip-cloud-renderer.ytmusic-section-list-renderer iron-selector#chips {
+                flex: 1 1 auto !important;
+                min-width: 0 !important;
+                box-sizing: border-box !important;
+                padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+                scroll-padding-inline: calc((100% - var(--ytmusic-content-width)) / 2) !important;
+            }
         """
         let cssJs = """
             (function() {

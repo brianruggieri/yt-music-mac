@@ -317,6 +317,12 @@ enum LightThemeEngine {
             // triangle WHITE. The blanket dark rule above would paint them near-black on a
             // dark scrim (invisible) — so re-whiten them here (more specific → wins).
             ['ytmusic-item-thumbnail-overlay-renderer ytmusic-play-button-renderer yt-icon, ytmusic-item-thumbnail-overlay-renderer ytmusic-play-button-renderer svg', 'color: #ffffff; fill: #ffffff'],
+            // …except album track rows. They reuse the thumbnail-overlay renderer for the hover play
+            // button that replaces the track number, but there's no art behind it, only the
+            // near-white row, so the re-whitened triangle all but vanished. Back to the dark default
+            // (the extra attribute makes this more specific than the exception above). Chart rows
+            // can show a rank AND art, so this keys on album-detail rows only.
+            ['ytmusic-responsive-list-item-renderer[is-album-detail-page] ytmusic-item-thumbnail-overlay-renderer ytmusic-play-button-renderer yt-icon, ytmusic-responsive-list-item-renderer[is-album-detail-page] ytmusic-item-thumbnail-overlay-renderer ytmusic-play-button-renderer svg', 'color: rgb(3, 3, 3); fill: rgb(3, 3, 3)'],
             // Brand red, white triangle — ONLY the standalone circular play affordances:
             // the page header CTA and the left-bar (guide) playlist buttons. These are
             // real circular buttons, so a #f03 fill reads as a proper brand play button.
@@ -531,8 +537,42 @@ enum LightThemeEngine {
             //      and the search text goes unreadable (the real light theme uses a SOLID grey
             //      pill for exactly this reason). Give it an opaque light fill so it reads on any
             //      backdrop — matches YT's own light-theme search box.
+            //  (3) State-scoped. Below ~936px YT collapses search to a bare icon button
+            //      (`[is-mobile-view]`) until it's clicked open (`[opened]`). Dark shows that
+            //      icon with no fill, but an unscoped fill painted it as a grey rounded square.
+            //      So the pill fill and hairline go only on the EXPANDED pill, and the collapsed
+            //      icon stays bare. This rule owns the hairline, and auditSurfaces() skips the
+            //      search box: an inline border the audit stamped on the wide pill used to
+            //      survive a resize down onto the collapsed icon.
             ['ytmusic-search-box .search-container', 'border-radius: 8px'],
-            ['ytmusic-search-box .search-box', 'background-color: rgb(233,233,233)'],
+            ['ytmusic-search-box:not([is-mobile-view]) .search-box, ytmusic-search-box[opened] .search-box',
+                'background-color: rgb(233,233,233); border: 1px solid rgba(0,0,0,0.12)'],
+            ['ytmusic-search-box[is-mobile-view]:not([opened]) .search-box',
+                'background-color: transparent; border-color: transparent'],
+            // Player-bar tonal buttons (play/pause, mute, ⋮) use YT's "Overlay" variant, which
+            // puts `filter: drop-shadow(0 0 1px rgba(0,0,0,.8))` on the glyph. It's a halo for a
+            // WHITE glyph over artwork, and it can't be seen on dark. On light the glyph is
+            // black, so the black halo smears its edges and the icon reads double-bold. Every
+            // Overlay+Tonal button we found sits in the player bar; none sit over art.
+            ['ytmusic-miniplayer .ytSpecButtonShapeNextTonal .ytSpecButtonShapeNextIcon, ytmusic-player-bar .ytSpecButtonShapeNextTonal .ytSpecButtonShapeNextIcon',
+                '-webkit-filter: none; filter: none'],
+            // Volume popup (new bar, opens on hover). The scanner can't see this one:
+            //  - YT paints the track and thumb on ::-webkit-slider-* pseudo-elements.
+            //  - The track's `background` shorthand contains var(), so WebKit hands the scanner
+            //    an empty longhand.
+            //  - The thumb is opaque light grey, which the scanner leaves alone on purpose.
+            // On light that left a white thumb and track on a grey pill. Re-theme it by
+            // inverting the dark roles: popup on the menu surface, filled track and thumb in
+            // primary ink, unfilled track in a mid grey. The horizontal sibling gets the
+            // same treatment. Each WebKit pseudo gets its own entry: one unknown pseudo in a
+            // selector list drops the whole rule.
+            ['ytmusic-miniplayer .ytMusicMiniPlayerVolumePopup', 'background-color: #fafafa'],
+            ['.ytSliderShapeVerticalSlider::-webkit-slider-runnable-track',
+                'background: linear-gradient(to top, rgb(14,14,14) 0, rgb(14,14,14) var(--yt-slider-shape-gradient-percent), rgba(0,0,0,0.28) var(--yt-slider-shape-gradient-percent), rgba(0,0,0,0.28) 100%)'],
+            ['.ytSliderShapeHostSlider::-webkit-slider-runnable-track',
+                'background: linear-gradient(to right, rgb(14,14,14) 0, rgb(14,14,14) var(--yt-slider-shape-gradient-percent), rgba(0,0,0,0.28) var(--yt-slider-shape-gradient-percent), rgba(0,0,0,0.28) 100%)'],
+            ['.ytSliderShapeVerticalSlider::-webkit-slider-thumb', 'background: rgb(14,14,14)'],
+            ['.ytSliderShapeHostSlider::-webkit-slider-thumb', 'background: rgb(14,14,14)'],
         ];
 
         // Brand red, used on purpose in a FEW active/hover places so it keeps meaning
@@ -541,18 +581,21 @@ enum LightThemeEngine {
         // is only ~3.6:1 and fails 4.5:1 for text); red FILLS/markers use brand #ff0033.
         const RED = [
             // Active/playing — the now-playing track title in the player bar reads as
-            // "this is live". It's text, so Red Ink. YT's own title rule is
+            // "this is live". It's text, so a text-safe red, but tuned for the BAR: Red Ink
+            // #cc0029 is 5.3:1 on the #f3f3f3 page and only 4.34:1 on the #dedede bar. That
+            // failed AA, so the runtime audit rewrote it to a 7:1 maroon (rgb(145,0,29)).
+            // #b70024 is the same hue at 5.1:1 on the bar, so it renders as written. YT's own title rule is
             // `.content-info-wrapper.ytmusic-player-bar .title.ytmusic-player-bar` (which
             // the engine inverts to black !important), so we mirror it and add one more
             // `.title` to win on specificity — equal-specificity would lose, since the
             // engine's selector-fixes are emitted after this block.
-            ['.content-info-wrapper.ytmusic-player-bar .title.title.ytmusic-player-bar', 'color: #cc0029'],
+            ['.content-info-wrapper.ytmusic-player-bar .title.title.ytmusic-player-bar', 'color: #b70024'],
             // Same for the NEW bar's title. The text paints on the child
             // `span.ytAttributedStringHost` (role=text), which inherits from
             // `div.ytmusicTrackInfoTitle` (colour from a --yt token the engine inverts). Doubling
             // the class (`.x.x`) on both lifts specificity above any scanner-emitted fix for
             // them, rather than leaning on source order (the selector-fixes come after this block).
-            ['ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle, ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle .ytAttributedStringHost.ytAttributedStringHost', 'color: #cc0029'],
+            ['ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle, ytmusic-miniplayer .ytmusicTrackInfoTitle.ytmusicTrackInfoTitle .ytAttributedStringHost.ytAttributedStringHost', 'color: #b70024'],
             // Active/playing — a red left marker on the selected sidebar (guide) item.
             // The label text stays near-black for legibility; red is the marker, not the
             // word. The app uses the guide drawer (no pivot bar); active entry carries
@@ -1150,6 +1193,9 @@ enum LightThemeEngine {
                 // to stamp inline hairlines on its pill buttons, which the visualizer then had
                 // to chase with a counter-observer — skip the whole control here instead.
                 if (el.closest('ytmusic-av-toggle') || el.closest('#milkviz-canvas-host')) continue;
+                // The search pill's fill and hairline are owned per state by ENHANCE (see the
+                // search rules). An inline stamp here would outlive the expanded state.
+                if (el.closest('ytmusic-search-box')) continue;
                 const st = getComputedStyle(el);
                 if (st.position === 'absolute' || st.position === 'fixed') continue;   // overlays, not surfaces
                 if ((parseFloat(st.borderTopLeftRadius) || 0) < 4) continue;     // not card-like
